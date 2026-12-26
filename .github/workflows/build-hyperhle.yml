@@ -352,11 +352,6 @@ jobs:
         shell: bash
         run: cargo build --release --locked --bin HyperHLE
 
-      - name: Run Rust unit tests
-        working-directory: emulator
-        shell: bash
-        run: cargo test --release --locked --lib
-
       - name: Stage files
         shell: bash
         run: |
@@ -370,3 +365,8 @@ jobs:
           name: HyperHLE-Foundation-Fix-Windows
           path: result/
           if-no-files-found: error
+
+      - name: Run Rust unit tests
+        working-directory: emulator
+        shell: bash
+        run: cargo test --release --locked --lib
