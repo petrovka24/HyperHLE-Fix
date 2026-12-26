@@ -1,4 +1,4 @@
-name: Build HyperHLE for iPhone (display diagnostic)
+name: Build HyperHLE for iPhone (native UIKit output)
 
 on:
   workflow_dispatch:
@@ -324,213 +324,572 @@ jobs:
           git -C emulator diff --stat
           git -C emulator submodule update --init --recursive
 
-      - name: Apply iOS display and touch diagnostic patch
+      - name: Apply native UIKit frame-output patch
         shell: bash
         run: |
           set -euo pipefail
-          cat > ios-display.patch <<'DISPLAY_PATCH_END'
+          cat > ios-native.patch <<'NATIVE_PATCH_END'
+          diff --git a/platform/ios/Sources/EmulatorCore.swift b/platform/ios/Sources/EmulatorCore.swift
+          index f04eed97..56832b8b 100644
+          --- a/platform/ios/Sources/EmulatorCore.swift
+          +++ b/platform/ios/Sources/EmulatorCore.swift
+          @@ -72,6 +72,7 @@ final class EmulatorCore {
+               typealias MetadataFree = @convention(c) (OpaquePointer?) -> Void
+               typealias RequestExit = @convention(c) () -> Void
+               typealias CurrentFPS = @convention(c) () -> Float
+          +    typealias SetFrameSink = @convention(c) (TouchHLEIOSFrameSink?) -> Void
+           
+               let kind: CoreKind
+               let runGame: RunGame
+          @@ -85,6 +86,7 @@ final class EmulatorCore {
+               let metadataFree: MetadataFree
+               let requestExit: RequestExit
+               let currentFPS: CurrentFPS
+          +    let setFrameSink: SetFrameSink?
+           
+               /// Cores are never unloaded: a core that has run a game leaves SDL and its
+               /// audio and CPU state behind it, and there is nothing to gain from
+          @@ -102,10 +104,16 @@ final class EmulatorCore {
+                   return core
+               }
+           
+          -    static func withRunning<T>(_ core: EmulatorCore, _ body: () -> T) -> T {
+          +    static func withRunning<T>(_ core: EmulatorCore, nativeOutput: Bool, _ body: () -> T) -> T {
+                   running = core
+                   setenv("TOUCHHLE_DEFAULT_OPTIONS_FILE", core.kind.defaultOptionsFileName, 1)
+          -        defer { running = nil }
+          +        if nativeOutput {
+          +            core.setFrameSink?(touchhle_ios_native_frame_sink())
+          +        }
+          +        defer {
+          +            core.setFrameSink?(nil)
+          +            running = nil
+          +        }
+                   return body()
+               }
+           
+          @@ -145,6 +153,11 @@ final class EmulatorCore {
+                   metadataFree = try symbol("touchhle_ios_game_metadata_free")
+                   requestExit = try symbol("touchhle_ios_request_exit")
+                   currentFPS = try symbol("touchhle_ios_current_fps")
+          +        if let address = dlsym(handle, "touchhle_ios_set_frame_sink") {
+          +            setFrameSink = unsafeBitCast(address, to: SetFrameSink.self)
+          +        } else {
+          +            setFrameSink = nil
+          +        }
+                   loadedAllSymbols = true
+               }
+           }
           diff --git a/platform/ios/Sources/NativeHost.swift b/platform/ios/Sources/NativeHost.swift
-          index 3d6e78a..62c8819 100644
+          index 3d6e78ab..e1d07f51 100644
           --- a/platform/ios/Sources/NativeHost.swift
           +++ b/platform/ios/Sources/NativeHost.swift
-          @@ -561,6 +561,8 @@ private final class GameControlsViewController: UIViewController {
+          @@ -362,12 +362,20 @@ private final class GameLibrary: ObservableObject {
+                           override: orientation,
+                           currentInterfaceOrientation: TouchHLENativeHost.currentInterfaceOrientation
+                       )
+          +            // Allow returning to SDL without rebuilding: create this marker
+          +            // in Documents before starting the game.
+          +            let useSDL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
+          +                .first.map { FileManager.default.fileExists(
+          +                    atPath: $0.appendingPathComponent("HyperHLE_use_sdl").path
+          +                ) } ?? false
+          +            let nativeOutput = core.setFrameSink != nil && !useSDL
+                       TouchHLENativeHost.hideHostWindow()
+                       TouchHLENativeHost.prepareGameControls(
+          -                launchOrientation: launchOrientation
+          +                launchOrientation: launchOrientation,
+          +                nativeOutput: nativeOutput
+                       ) { [weak self] in
+                           guard let self else { return }
+          -                let result = EmulatorCore.withRunning(core) {
+          +                let result = EmulatorCore.withRunning(core, nativeOutput: nativeOutput) {
+                               game.url.path.withCString { path in
+                                   touchhle_ios_launch_game(
+                                       core.runGame,
+          @@ -520,7 +528,48 @@ private final class GameControlsWindow: UIWindow {
+               }
+           }
+           
+          +// A real UIKit touch surface. Normalize against the whole window, just as
+          +// SDL does; the emulator's existing viewport/orientation mapping then applies.
+          +private final class NativeGameTouchSurface: UIView {
+          +    private var fingers: [ObjectIdentifier: Int64] = [:]
+          +    private var nextFinger: Int64 = 1
+          +
+          +    private func send(_ touches: Set<UITouch>, phase: Int32) {
+          +        guard bounds.width > 0, bounds.height > 0 else { return }
+          +        for touch in touches {
+          +            let key = ObjectIdentifier(touch)
+          +            if phase == 0 {
+          +                fingers[key] = nextFinger
+          +                nextFinger += 1
+          +            }
+          +            guard let finger = fingers[key] else { continue }
+          +            let point = touch.location(in: self)
+          +            let previous = touch.previousLocation(in: self)
+          +            let x = Float(min(1, max(0, (point.x - bounds.minX) / bounds.width)))
+          +            let y = Float(min(1, max(0, (point.y - bounds.minY) / bounds.height)))
+          +            let dx: Float = phase == 1 ? Float((point.x - previous.x) / bounds.width) : 0
+          +            let dy: Float = phase == 1 ? Float((point.y - previous.y) / bounds.height) : 0
+          +            touchhle_ios_forward_touch(phase, finger, x, y, dx, dy)
+          +            if phase == 2 { fingers.removeValue(forKey: key) }
+          +        }
+          +    }
+          +
+          +    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+          +        send(touches, phase: 0)
+          +    }
+          +    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+          +        send(touches, phase: 1)
+          +    }
+          +    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+          +        send(touches, phase: 2)
+          +    }
+          +    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+          +        send(touches, phase: 2)
+          +    }
+          +}
+          +
+           private final class GameControlsViewController: UIViewController {
+          +    var nativeOutput = false
+               var allowedOrientations: UIInterfaceOrientationMask = .portrait
+               var onExit: (() -> Void)?
+           
+          @@ -558,9 +607,27 @@ private final class GameControlsViewController: UIViewController {
+                   allowedOrientations
+               }
+           
+          +    override func loadView() {
+          +        if nativeOutput {
+          +            let surface = NativeGameTouchSurface(frame: .zero)
+          +            surface.isMultipleTouchEnabled = true
+          +            view = surface
+          +        } else {
+          +            super.loadView()
+          +        }
+          +    }
+          +
                override func viewDidLoad() {
                    super.viewDidLoad()
-                   view.backgroundColor = .clear
-          +        view.isOpaque = false
-          +        view.layer.isOpaque = false
+          -        view.backgroundColor = .clear
+          +        view.backgroundColor = nativeOutput ? .black : .clear
+          +        view.isOpaque = nativeOutput
+          +        if nativeOutput {
+          +            let frameView = UIView(frame: .zero)
+          +            frameView.isUserInteractionEnabled = false
+          +            frameView.isOpaque = true
+          +            view.addSubview(frameView)
+          +            touchhle_ios_set_native_frame_view(frameView)
+          +        }
                    view.addSubview(exitButton)
            
                    NSLayoutConstraint.activate([
-          @@ -608,6 +610,7 @@ final class TouchHLENativeHost: NSObject {
-               private static let shared = TouchHLENativeHost()
-               private var window: UIWindow?
-               private var gameControlsWindow: GameControlsWindow?
-          +    private var gameWindowProbe: Timer?
-           
+          @@ -638,10 +705,12 @@ final class TouchHLENativeHost: NSObject {
                @MainActor
-               static var currentInterfaceOrientation: UIInterfaceOrientation {
-          @@ -681,8 +684,11 @@ final class TouchHLENativeHost: NSObject {
+               static func prepareGameControls(
+                   launchOrientation: Int,
+          +        nativeOutput: Bool,
+                   completion: @escaping @MainActor () -> Void
+               ) {
+                   shared.presentGameControls(
+                       launchOrientation: launchOrientation,
+          +            nativeOutput: nativeOutput,
+                       completion: completion
+                   )
+               }
+          @@ -670,6 +739,7 @@ final class TouchHLENativeHost: NSObject {
+               @MainActor
+               private func presentGameControls(
+                   launchOrientation: Int,
+          +        nativeOutput: Bool,
+                   completion: @escaping @MainActor () -> Void
+               ) {
+                   guard gameControlsWindow == nil,
+          @@ -681,10 +751,13 @@ final class TouchHLENativeHost: NSObject {
            
                    let controlsWindow = GameControlsWindow(windowScene: windowScene)
                    controlsWindow.windowLevel = UIWindow.Level.normal + 3
           -        controlsWindow.accessibilityIdentifier = "HyperHLE.gameControls"
-          +        // Keep this identifier in sync with SDLUIKitSceneDelegate.
+          -        controlsWindow.backgroundColor = .clear
           +        controlsWindow.accessibilityIdentifier = "touchHLE.gameControls"
-                   controlsWindow.backgroundColor = .clear
-          +        controlsWindow.isOpaque = false
-          +        controlsWindow.layer.isOpaque = false
+          +        controlsWindow.backgroundColor = nativeOutput ? .black : .clear
+          +        controlsWindow.isOpaque = nativeOutput
+          +        controlsWindow.layer.isOpaque = nativeOutput
            
                    let viewController = GameControlsViewController()
+          +        viewController.nativeOutput = nativeOutput
                    let launchOrientationMask: UIInterfaceOrientationMask
-          @@ -757,7 +763,8 @@ final class TouchHLENativeHost: NSObject {
-                       // UIKit stops dispatching touches to every window in it — timers
-                       // and hit-testing keep working, which is what made this so hard to
-                       // see. Give the transition run-loop turns to commit first.
-          -            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-          +            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-          +                self?.startGameWindowProbe()
-                           completion()
-                       }
-                       return
-          @@ -774,8 +781,64 @@ final class TouchHLENativeHost: NSObject {
-                   }
-               }
+                   switch launchOrientation {
+                   case 1:
+          @@ -701,7 +774,7 @@ final class TouchHLENativeHost: NSObject {
            
-          +    // A diagnostic build: once SDL has opened its own UIWindow, remove the
-          +    // separate full-screen controls window to rule out obscured content or
-          +    // intercepted touches. Keep it during the pre-launch orientation change.
-          +    // A marker in Documents opts back into the regular controls.
-          +    @MainActor
-          +    private func startGameWindowProbe() {
-          +        gameWindowProbe?.invalidate()
-          +        let timer = Timer(
-          +            timeInterval: 0.15,
-          +            target: self,
-          +            selector: #selector(probeGameWindow(_:)),
-          +            userInfo: nil,
-          +            repeats: true
-          +        )
-          +        gameWindowProbe = timer
-          +        RunLoop.main.add(timer, forMode: .common)
-          +    }
-          +
-          +    @MainActor
-          +    @objc private func probeGameWindow(_ timer: Timer) {
-          +        guard let scene = gameControlsWindow?.windowScene,
-          +              let gameWindow = scene.windows.first(where: { candidate in
-          +                  guard !candidate.isHidden,
-          +                        candidate !== self.window,
-          +                        candidate !== self.gameControlsWindow,
-          +                        let root = candidate.rootViewController else { return false }
-          +                  return NSStringFromClass(type(of: root)).contains("SDL_uikitviewcontroller")
-          +                      || NSStringFromClass(type(of: candidate)).contains("SDL_uikitwindow")
-          +              })
-          +        else { return }
-          +
-          +        for candidate in scene.windows {
-          +            print("IOS-WINDOW-DIAG class=\(NSStringFromClass(type(of: candidate))) " +
-          +                  "level=\(candidate.windowLevel.rawValue) bounds=\(candidate.bounds) " +
-          +                  "hidden=\(candidate.isHidden) opaque=\(candidate.isOpaque) " +
-          +                  "alpha=\(candidate.alpha) key=\(candidate.isKeyWindow)")
-          +        }
-          +
-          +        let keepOverlay = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
-          +            .first.map { directory in
-          +                FileManager.default.fileExists(
-          +                    atPath: directory.appendingPathComponent("HyperHLE_keep_overlay").path
-          +                )
-          +            } ?? false
-          +        if !keepOverlay {
-          +            gameControlsWindow?.isHidden = true
-          +            gameWindow.makeKey()
-          +        }
-          +        print("IOS-WINDOW-DIAG overlayHidden=\(gameControlsWindow?.isHidden ?? true) " +
-          +              "gameKey=\(gameWindow.isKeyWindow) keepOverlay=\(keepOverlay)")
-          +        timer.invalidate()
-          +        gameWindowProbe = nil
-          +    }
-          +
+                   controlsWindow.rootViewController = viewController
+                   viewController.loadViewIfNeeded()
+          -        controlsWindow.interactiveView = viewController.exitButton
+          +        controlsWindow.interactiveView = nativeOutput ? viewController.view : viewController.exitButton
+                   controlsWindow.isHidden = false
+                   gameControlsWindow = controlsWindow
+           
+          @@ -776,6 +849,7 @@ final class TouchHLENativeHost: NSObject {
+           
                @MainActor
                private func dismissGameControls() {
-          +        gameWindowProbe?.invalidate()
-          +        gameWindowProbe = nil
+          +        touchhle_ios_set_native_frame_view(nil)
                    gameControlsWindow?.isHidden = true
                    gameControlsWindow?.rootViewController = nil
                    gameControlsWindow = nil
-          diff --git a/src/frameworks/core_animation/composition.rs b/src/frameworks/core_animation/composition.rs
-          index 6fc98d6..357b099 100644
-          --- a/src/frameworks/core_animation/composition.rs
-          +++ b/src/frameworks/core_animation/composition.rs
-          @@ -290,7 +290,7 @@ unsafe fn dump_composite_diag(
-               // every five seconds for the first two minutes is enough to follow a
-               // session, and it keeps both the readback cost and the number of dump
-               // files small.
-          -    if frame != 0 && (frame % 300 != 0 || frame > 7200) {
-          +    if frame > 2 && frame != 60 && (frame % 300 != 0 || frame > 7200) {
-                   return;
+          diff --git a/platform/ios/Sources/TouchHLEHost-Bridging-Header.h b/platform/ios/Sources/TouchHLEHost-Bridging-Header.h
+          index 9f37dbc4..4e90fc57 100644
+          --- a/platform/ios/Sources/TouchHLEHost-Bridging-Header.h
+          +++ b/platform/ios/Sources/TouchHLEHost-Bridging-Header.h
+          @@ -1,6 +1,18 @@
+           #include <stdbool.h>
+           #include <stdint.h>
+           #include <stddef.h>
+          +#import <UIKit/UIKit.h>
+          +
+          +// Frame sink ABI shared with the Rust core. The provider owns the buffer;
+          +// the native presenter copies it before returning.
+          +typedef int32_t (*TouchHLEIOSFrameSink)(
+          +    const uint8_t * _Nonnull rgba, uint32_t width, uint32_t height,
+          +    float left, float top, float width_fraction, float height_fraction
+          +);
+          +TouchHLEIOSFrameSink _Nonnull touchhle_ios_native_frame_sink(void);
+          +void touchhle_ios_set_native_frame_view(UIView * _Nullable view);
+          +void touchhle_ios_forward_touch(int32_t phase, int64_t finger,
+          +    float x, float y, float dx, float dy);
+           
+           // Whether dynarmic can get the executable memory it needs. Without it,
+           // starting a game kills the app.
+          diff --git a/platform/ios/Sources/main.m b/platform/ios/Sources/main.m
+          index 40ff8b51..d9d9f3a7 100644
+          --- a/platform/ios/Sources/main.m
+          +++ b/platform/ios/Sources/main.m
+          @@ -8,22 +8,119 @@
+           #include <stdint.h>
+           #include <stdio.h>
+           #include <stdlib.h>
+          +#include <string.h>
+           #include <sys/sysctl.h>
+           #include <sys/types.h>
+           #include <unistd.h>
+           
+           #import <Foundation/Foundation.h>
+           #import <TargetConditionals.h>
+          +#import <QuartzCore/QuartzCore.h>
+          +#import "TouchHLEHost-Bridging-Header.h"
+           
+          -// Each emulator core exports this; the host passes in the one belonging to the
+          -// core it loaded for this game.
+          -typedef int32_t (*TouchHLEIOSRunGameFn)(
+          -    const char *path,
+          -    int32_t scale_hack,
+          -    int32_t orientation,
+          -    int32_t network_access,
+          -    int32_t analog_stick_tilt_controls
+          -);
+          +// The Swift controller owns this view for the duration of a game session.
+          +// Clear the reference before tearing the window down.
+          +static UIView *native_frame_view;
+          +static unsigned long native_frame_count;
+          +
+          +void touchhle_ios_set_native_frame_view(UIView *view) {
+          +    native_frame_view = view;
+          +    native_frame_count = 0;
+          +}
+          +
+          +static int32_t native_present_rgba(
+          +    const uint8_t *rgba, uint32_t width, uint32_t height,
+          +    float left, float top, float width_fraction, float height_fraction
+          +) {
+          +    @autoreleasepool {
+          +        UIView *view = native_frame_view;
+          +        if (!view || !view.superview || !view.window || ![NSThread isMainThread]) {
+          +            return -1;
+          +        }
+          +        if (!rgba || !width || !height || width > 8192 || height > 8192
+          +            || (size_t)width * height > 16 * 1024 * 1024) {
+          +            return -2;
+          +        }
+          +        const size_t stride = (size_t)width * 4;
+          +        const size_t size = stride * height;
+          +        CFMutableDataRef data = CFDataCreateMutable(kCFAllocatorDefault, (CFIndex)size);
+          +        if (!data) return -3;
+          +        CFDataSetLength(data, (CFIndex)size);
+          +        uint8_t *destination = CFDataGetMutableBytePtr(data);
+          +        // OpenGL's origin is bottom-left; CGImage expects top-first rows.
+          +        for (uint32_t row = 0; row < height; ++row) {
+          +            memcpy(destination + row * stride, rgba + (height - 1 - row) * stride, stride);
+          +        }
+          +        CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+          +        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+          +        CGImageRef image = NULL;
+          +        if (provider && space) {
+          +            // The final framebuffer is opaque. Ignore the unused alpha byte.
+          +            image = CGImageCreate(width, height, 8, 32, stride, space,
+          +                kCGBitmapByteOrder32Big | kCGImageAlphaNoneSkipLast, provider,
+          +                NULL, false, kCGRenderingIntentDefault);
+          +        }
+          +        int32_t result = -4;
+          +        if (image) {
+          +            CGRect bounds = view.superview.bounds;
+          +            [CATransaction begin];
+          +            [CATransaction setDisableActions:YES];
+          +            view.frame = CGRectMake(bounds.origin.x + left * bounds.size.width,
+          +                bounds.origin.y + top * bounds.size.height,
+          +                width_fraction * bounds.size.width,
+          +                height_fraction * bounds.size.height);
+          +            view.layer.contentsGravity = kCAGravityResize;
+          +            view.layer.contents = (__bridge id)image;
+          +            [CATransaction commit];
+          +            const unsigned long n = ++native_frame_count;
+          +            if (n == 1 && !view.window.isKeyWindow) {
+          +                // Touches now belong to the UIKit window, not SDL's window.
+          +                [view.window makeKeyWindow];
+          +            }
+          +            // The emulator monopolizes the main thread. Do not rely solely on
+          +            // the normal end-of-runloop Core Animation transaction.
+          +            [CATransaction flush];
+          +            if (n <= 3 || n % 120 == 0) {
+          +                fprintf(stderr, "NATIVE-UI frame=%lu %ux%u view=%s key=%d hidden=%d\n",
+          +                    n, width, height, NSStringFromCGRect(view.frame).UTF8String,
+          +                    view.window.isKeyWindow, view.window.isHidden);
+          +            }
+          +            // 1 = layer updated, 2 = window hidden, 4 = window is key.
+          +            result = 1 | (view.window.isHidden ? 2 : 0) | (view.window.isKeyWindow ? 4 : 0);
+          +            CGImageRelease(image);
+          +        } else {
+          +            fprintf(stderr, "NATIVE-UI could not create CGImage\n");
+          +        }
+          +        if (space) CGColorSpaceRelease(space);
+          +        if (provider) CGDataProviderRelease(provider);
+          +        CFRelease(data);
+          +        return result;
+          +    }
+          +}
+          +
+          +TouchHLEIOSFrameSink touchhle_ios_native_frame_sink(void) {
+          +    return native_present_rgba;
+          +}
+          +
+          +void touchhle_ios_forward_touch(int32_t phase, int64_t finger,
+          +    float x, float y, float dx, float dy) {
+          +    SDL_Event event;
+          +    SDL_zero(event);
+          +    event.type = phase == 0 ? SDL_FINGERDOWN : phase == 1 ? SDL_FINGERMOTION : SDL_FINGERUP;
+          +    event.tfinger.timestamp = SDL_GetTicks();
+          +    event.tfinger.touchId = 1;
+          +    event.tfinger.fingerId = (SDL_FingerID)finger;
+          +    event.tfinger.x = x;
+          +    event.tfinger.y = y;
+          +    event.tfinger.dx = dx;
+          +    event.tfinger.dy = dy;
+          +    event.tfinger.pressure = phase == 2 ? 0.0f : 1.0f;
+          +    const int pushed = SDL_PushEvent(&event);
+          +    if (phase != 1 || pushed != 1) {
+          +        fprintf(stderr, "NATIVE-TOUCH phase=%d x=%.3f y=%.3f queued=%d\n",
+          +            phase, x, y, pushed);
+          +    }
+          +}
+           
+           // Dynarmic needs writable-executable memory, and two things can grant it:
+           //
+          diff --git a/platform/ios/rust-entry/src/lib.rs b/platform/ios/rust-entry/src/lib.rs
+          index 68444da3..ec6474b8 100644
+          --- a/platform/ios/rust-entry/src/lib.rs
+          +++ b/platform/ios/rust-entry/src/lib.rs
+          @@ -61,6 +61,11 @@ pub extern "C" fn touchhle_ios_current_fps() -> f32 {
+               touchHLE::host_fps()
+           }
+           
+          +#[no_mangle]
+          +pub extern "C" fn touchhle_ios_set_frame_sink(sink: Option<touchHLE::HostFrameSink>) {
+          +    touchHLE::set_host_frame_sink(sink);
+          +}
+          +
+           #[no_mangle]
+           pub extern "C" fn touchhle_ios_run() -> i32 {
+               run_touchhle(vec![String::new()])
+          @@ -180,7 +185,13 @@ pub unsafe extern "C" fn touchhle_ios_run_game(
+           
+               let mut args = vec!["HyperHLE".to_owned(), path];
+           
+          -    if (1..=4).contains(&scale_hack) {
+          +    if touchHLE::host_frame_sink().is_some() {
+          +        // Start this experimental path at a safe resolution and ensure even
+          +        // fullscreen EAGL layers pass through the Core Animation compositor.
+          +        args.push("--scale-hack=1".to_owned());
+          +        args.push("--force-composition".to_owned());
+          +        eprintln!("NATIVE-PRESENT requested: forcing composition and scale 1x");
+          +    } else if (1..=4).contains(&scale_hack) {
+                   args.push(format!("--scale-hack={scale_hack}"));
                }
            
-          @@ -299,13 +299,23 @@ unsafe fn dump_composite_diag(
-                   ("window", host_framebuffer, viewport),
-               ];
-               for (name, framebuffer, rect) in targets {
-          +        // Record the actual target and errors, not just the intended FBO.
-          +        let _ = gles.GetError();
-          +        gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, framebuffer);
-          +        let status = gles.CheckFramebufferStatusOES(gles11::FRAMEBUFFER_OES);
-          +        let bind_error = gles.GetError();
-                   let pixels = composite_readback(gles, framebuffer, rect);
-          +        let read_error = gles.GetError();
-                   let stats = rgba_stats(&pixels);
-                   let pixel_count = rect.2 as usize * rect.3 as usize;
-                   log!(
-          -            "COMPOSITE-DIAG frame={} target={} rect=({}, {}, {}, {}) non_black={}/{} non_transparent={}/{} max={}",
-          +            "COMPOSITE-DIAG frame={} target={} fbo={:#x} status={:#x} bind_error={:#x} read_error={:#x} rect=({}, {}, {}, {}) non_black={}/{} non_transparent={}/{} max={}",
-                       frame,
-                       name,
-          +            framebuffer,
-          +            status,
-          +            bind_error,
-          +            read_error,
-                       rect.0,
-                       rect.1,
-                       rect.2,
-          @@ -317,7 +327,9 @@ unsafe fn dump_composite_diag(
-                       stats.max
-                   );
-                   let path = format!("composite-dump/{}_f{:05}.ppm", name, frame);
-          -        if std::fs::create_dir_all("composite-dump").is_ok() {
-          +        if crate::env_flag_cached!("TOUCHHLE_DUMP_COMPOSITE")
-          +            && std::fs::create_dir_all("composite-dump").is_ok()
-          +        {
-                       crate::debug::write_ppm(&path, rect.2, rect.3, &crate::debug::rgba8_to_rgb8(&pixels));
-                   }
-               }
-          @@ -971,7 +983,8 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
+          diff --git a/src/frameworks/core_animation/composition.rs b/src/frameworks/core_animation/composition.rs
+          index 6fc98d67..e170ac01 100644
+          --- a/src/frameworks/core_animation/composition.rs
+          +++ b/src/frameworks/core_animation/composition.rs
+          @@ -42,6 +42,12 @@ pub(super) struct State {
+               readback_drawable: Option<id>,
+               last_readback_geometry: Option<(id, u32, u32, Matrix<4>)>,
+               readback_geometry_reports: u8,
+          +    #[cfg(target_os = "ios")]
+          +    native_frame_pixels: Vec<u8>,
+          +    #[cfg(target_os = "ios")]
+          +    native_frame_next: Option<Instant>,
+          +    #[cfg(target_os = "ios")]
+          +    native_frame_count: u32,
+           }
+           
+           #[derive(PartialEq)]
+          @@ -326,6 +332,73 @@ unsafe fn dump_composite_diag(
+               let _ = gles.GetError();
+           }
+           
+          +/// Copy the final, already rotated window image to the UIKit host. This
+          +/// intentionally does not depend on SDL's drawable being visible on screen.
+          +/// The callback copies the bytes before returning; the storage is reused.
+          +#[cfg(target_os = "ios")]
+          +unsafe fn submit_native_frame(
+          +    gles: &mut dyn GLES,
+          +    state: &mut State,
+          +    framebuffer: GLuint,
+          +    viewport: (u32, u32, u32, u32),
+          +    drawable: (u32, u32),
+          +) {
+          +    let Some(sink) = crate::host_frame_sink() else { return };
+          +    let now = Instant::now();
+          +    if state.native_frame_next.is_some_and(|next| now < next) {
+          +        return;
+          +    }
+          +    state.native_frame_next = Some(now + Duration::from_millis(33));
+          +    let (x, y, width, height) = viewport;
+          +    let (dw, dh) = drawable;
+          +    if width == 0 || height == 0 || dw == 0 || dh == 0
+          +        || x.saturating_add(width) > dw || y.saturating_add(height) > dh
+          +    {
+          +        log_once!("NATIVE-PRESENT invalid viewport {:?} drawable {:?}", viewport, drawable);
+          +        return;
+          +    }
+          +    let Some(bytes) = (width as usize).checked_mul(height as usize)
+          +        .and_then(|n| n.checked_mul(4))
+          +    else { return };
+          +    // Never allocate an unbounded host image if a driver reports bad geometry.
+          +    if bytes > 64 * 1024 * 1024 {
+          +        log_once!("NATIVE-PRESENT refusing oversized image: {} bytes", bytes);
+          +        return;
+          +    }
+          +
+          +    let _ = gles.GetError();
+          +    gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, framebuffer);
+          +    let status = gles.CheckFramebufferStatusOES(gles11::FRAMEBUFFER_OES);
+          +    if status != gles11::FRAMEBUFFER_COMPLETE_OES {
+          +        log_once!("NATIVE-PRESENT incomplete window framebuffer: {status:#x}");
+          +        return;
+          +    }
+          +    state.native_frame_pixels.resize(bytes, 0);
+          +    gles.PixelStorei(gles11::PACK_ALIGNMENT, 4);
+          +    gles.ReadPixels(
+          +        x as _, y as _, width as _, height as _, gles11::RGBA,
+          +        gles11::UNSIGNED_BYTE, state.native_frame_pixels.as_mut_ptr().cast(),
+          +    );
+          +    let error = gles.GetError();
+          +    if error != 0 {
+          +        log_once!("NATIVE-PRESENT readback error: {error:#x}");
+          +        return;
+          +    }
+          +    state.native_frame_count = state.native_frame_count.saturating_add(1);
+          +    let n = state.native_frame_count;
+          +    let result = sink(
+          +        state.native_frame_pixels.as_ptr(), width, height,
+          +        x as f32 / dw as f32, (dh - y - height) as f32 / dh as f32,
+          +        width as f32 / dw as f32, height as f32 / dh as f32,
+          +    );
+          +    if n <= 3 || n % 120 == 0 {
+          +        let step = (bytes / 4 / 256).max(1);
+          +        let nonblack = state.native_frame_pixels.chunks_exact(4).step_by(step)
+          +            .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0).count();
+          +        log!("NATIVE-PRESENT frame={n} size={width}x{height} viewport={viewport:?} drawable={drawable:?} nonblack_samples={nonblack} ui_result={result}");
+          +    }
+          +}
+          +
+           // Core Animation presents at refresh boundaries and drops missed frames.
+           // https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/CoreAnimation_guide/Introduction/Introduction.html
+           const COMPOSITION_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+          @@ -519,6 +592,8 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
+                   env.window().perf_context_token(),
+               );
+               let host_framebuffer = env.window().host_framebuffer();
+          +    #[cfg(target_os = "ios")]
+          +    let native_drawable_size = env.window().native_drawable_size();
+               if crate::env_flag_cached!("TOUCHHLE_TRACE_PRESENT") {
+                   let viewport = present_frame_args.0;
+                   let orientation = env.window().current_rotation();
+          @@ -971,6 +1046,14 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
                        present_frame_args.2,
                        present_frame_args.3,
                    );
-          -        if crate::env_flag_cached!("TOUCHHLE_DUMP_COMPOSITE") {
-          +        // Log pixel counts on iOS, without saving screenshots.
-          +        if cfg!(target_os = "ios") || crate::env_flag_cached!("TOUCHHLE_DUMP_COMPOSITE") {
+          +        #[cfg(target_os = "ios")]
+          +        submit_native_frame(
+          +            gles.as_mut(),
+          +            &mut env.framework_state.core_animation.composition,
+          +            host_framebuffer,
+          +            present_frame_args.0,
+          +            native_drawable_size,
+          +        );
+                   if crate::env_flag_cached!("TOUCHHLE_DUMP_COMPOSITE") {
                        dump_composite_diag(
                            gles.as_mut(),
-                           composite_framebuffer,
-          diff --git a/src/frameworks/opengles/eagl.rs b/src/frameworks/opengles/eagl.rs
-          index 9809ee6..494389b 100644
-          --- a/src/frameworks/opengles/eagl.rs
-          +++ b/src/frameworks/opengles/eagl.rs
-          @@ -2643,19 +2643,22 @@ unsafe fn read_renderbuffer(gles: &mut dyn GLES, renderbuffer: GLuint, mut pixel
-                   Instant::now().saturating_duration_since(before)
-               );
+          diff --git a/src/lib.rs b/src/lib.rs
+          index 11731ca3..6fd967d4 100644
+          --- a/src/lib.rs
+          +++ b/src/lib.rs
+          @@ -144,6 +144,25 @@ static HOST_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+           #[cfg(target_os = "ios")]
+           static HOST_FPS_BITS: AtomicU32 = AtomicU32::new(0);
            
-          -    if gles.is_native_es1() {
-          +    if cfg!(target_os = "ios") || gles.is_native_es1() {
-                   static READBACK_FRAMES: AtomicU32 = AtomicU32::new(0);
-                   let frame = READBACK_FRAMES.fetch_add(1, Ordering::Relaxed);
-                   if matches!(frame, 0 | 60 | 300 | 600 | 1800 | 3600) {
-                       let step = (pixel_buffer.len() / 4 / 256).max(1);
-                       let colour_samples = pixel_buffer.chunks_exact(4).step_by(step)
-                           .filter(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0).count();
-          +            let alpha_samples = pixel_buffer.chunks_exact(4).step_by(step)
-          +                .filter(|pixel| pixel[3] != 0).count();
-                       log!(
-          -                "Native ES1 readback #{}: rb={:#x} {}x{}, guest_fbo={:#x}, \
-          +                "Guest readback #{}: rb={:#x} {}x{}, guest_fbo={:#x}, \
-                            colour_attachment={:#x}, status={:#x}, app_fbo={}, \
-          -                 nonblack_samples={}",
-          +                 nonblack_samples={}, nonzero_alpha_samples={}",
-                           frame, renderbuffer, width, height, old_framebuffer,
-          -                attached_renderbuffer, framebuffer_status, use_bound_framebuffer, colour_samples
-          +                attached_renderbuffer, framebuffer_status, use_bound_framebuffer, colour_samples,
-          +                alpha_samples
-                       );
-                   }
+          +/// Synchronous RGBA8 frame callback installed by the iOS host. Pixels are
+          +/// bottom-up and the last four arguments are the top-left normalized rect.
+          +#[cfg(target_os = "ios")]
+          +pub type HostFrameSink = unsafe extern "C" fn(*const u8, u32, u32, f32, f32, f32, f32) -> i32;
+          +
+          +#[cfg(target_os = "ios")]
+          +static HOST_FRAME_SINK: std::sync::Mutex<Option<HostFrameSink>> =
+          +    std::sync::Mutex::new(None);
+          +
+          +#[cfg(target_os = "ios")]
+          +pub fn set_host_frame_sink(sink: Option<HostFrameSink>) {
+          +    *HOST_FRAME_SINK.lock().unwrap() = sink;
+          +}
+          +
+          +#[cfg(target_os = "ios")]
+          +pub fn host_frame_sink() -> Option<HostFrameSink> {
+          +    *HOST_FRAME_SINK.lock().unwrap()
+          +}
+          +
+           #[cfg(target_os = "ios")]
+           pub fn request_host_exit() {
+               HOST_EXIT_REQUESTED.store(true, Ordering::Release);
+          diff --git a/src/window.rs b/src/window.rs
+          index 902b2902..4920aac7 100644
+          --- a/src/window.rs
+          +++ b/src/window.rs
+          @@ -3649,6 +3649,11 @@ impl Window {
+                   self.viewport_in_drawable(self.window.drawable_size())
                }
-          DISPLAY_PATCH_END
-          git -C emulator apply --check ../ios-display.patch
-          git -C emulator apply ../ios-display.patch
+           
+          +    #[cfg(target_os = "ios")]
+          +    pub(crate) fn native_drawable_size(&self) -> (u32, u32) {
+          +        self.window.drawable_size()
+          +    }
+          +
+               /// OpenGL uses the bottom-left origin. Converting the fitted rectangle
+               /// keeps input on the image when the two bars differ by one pixel.
+               pub fn gl_viewport(&self) -> (u32, u32, u32, u32) {
+          NATIVE_PATCH_END
+          git -C emulator apply --check ../ios-native.patch
+          git -C emulator apply ../ios-native.patch
           git -C emulator diff --check
           git -C emulator diff --stat
 
@@ -594,6 +953,15 @@ jobs:
           set -o pipefail
           sh platform/ios/scripts/build-host.sh iphoneos Release 2>&1 | tee build.log
 
+      - name: Verify native presenter ABI in compiled core
+        working-directory: emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          core=build/host-iphoneos/Build/Products/Release-iphoneos/HyperHLE.app/Frameworks/libhyperhle_core.dylib
+          test -f "$core"
+          xcrun nm -gU "$core" | grep -F ' _touchhle_ios_set_frame_sink'
+
       - name: Package unsigned IPA
         working-directory: emulator
         shell: bash
@@ -607,6 +975,6 @@ jobs:
       - name: Upload the unsigned IPA
         uses: actions/upload-artifact@v4
         with:
-          name: HyperHLE-iOS-Display-Diagnostic
+          name: HyperHLE-iOS-Native-Output
           path: emulator/dist/HyperHLE-iOS-unsigned.ipa
           if-no-files-found: error
