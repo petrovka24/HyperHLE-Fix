@@ -1,4 +1,4 @@
-name: Build HyperHLE for iPhone
+name: Build HyperHLE for iPhone (display diagnostic)
 
 on:
   workflow_dispatch:
@@ -324,6 +324,216 @@ jobs:
           git -C emulator diff --stat
           git -C emulator submodule update --init --recursive
 
+      - name: Apply iOS display and touch diagnostic patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > ios-display.patch <<'DISPLAY_PATCH_END'
+          diff --git a/platform/ios/Sources/NativeHost.swift b/platform/ios/Sources/NativeHost.swift
+          index 3d6e78a..62c8819 100644
+          --- a/platform/ios/Sources/NativeHost.swift
+          +++ b/platform/ios/Sources/NativeHost.swift
+          @@ -561,6 +561,8 @@ private final class GameControlsViewController: UIViewController {
+               override func viewDidLoad() {
+                   super.viewDidLoad()
+                   view.backgroundColor = .clear
+          +        view.isOpaque = false
+          +        view.layer.isOpaque = false
+                   view.addSubview(exitButton)
+           
+                   NSLayoutConstraint.activate([
+          @@ -608,6 +610,7 @@ final class TouchHLENativeHost: NSObject {
+               private static let shared = TouchHLENativeHost()
+               private var window: UIWindow?
+               private var gameControlsWindow: GameControlsWindow?
+          +    private var gameWindowProbe: Timer?
+           
+               @MainActor
+               static var currentInterfaceOrientation: UIInterfaceOrientation {
+          @@ -681,8 +684,11 @@ final class TouchHLENativeHost: NSObject {
+           
+                   let controlsWindow = GameControlsWindow(windowScene: windowScene)
+                   controlsWindow.windowLevel = UIWindow.Level.normal + 3
+          -        controlsWindow.accessibilityIdentifier = "HyperHLE.gameControls"
+          +        // Keep this identifier in sync with SDLUIKitSceneDelegate.
+          +        controlsWindow.accessibilityIdentifier = "touchHLE.gameControls"
+                   controlsWindow.backgroundColor = .clear
+          +        controlsWindow.isOpaque = false
+          +        controlsWindow.layer.isOpaque = false
+           
+                   let viewController = GameControlsViewController()
+                   let launchOrientationMask: UIInterfaceOrientationMask
+          @@ -757,7 +763,8 @@ final class TouchHLENativeHost: NSObject {
+                       // UIKit stops dispatching touches to every window in it — timers
+                       // and hit-testing keep working, which is what made this so hard to
+                       // see. Give the transition run-loop turns to commit first.
+          -            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+          +            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+          +                self?.startGameWindowProbe()
+                           completion()
+                       }
+                       return
+          @@ -774,8 +781,64 @@ final class TouchHLENativeHost: NSObject {
+                   }
+               }
+           
+          +    // A diagnostic build: once SDL has opened its own UIWindow, remove the
+          +    // separate full-screen controls window to rule out obscured content or
+          +    // intercepted touches. Keep it during the pre-launch orientation change.
+          +    // A marker in Documents opts back into the regular controls.
+          +    @MainActor
+          +    private func startGameWindowProbe() {
+          +        gameWindowProbe?.invalidate()
+          +        let timer = Timer(
+          +            timeInterval: 0.15,
+          +            target: self,
+          +            selector: #selector(probeGameWindow(_:)),
+          +            userInfo: nil,
+          +            repeats: true
+          +        )
+          +        gameWindowProbe = timer
+          +        RunLoop.main.add(timer, forMode: .common)
+          +    }
+          +
+          +    @MainActor
+          +    @objc private func probeGameWindow(_ timer: Timer) {
+          +        guard let scene = gameControlsWindow?.windowScene,
+          +              let gameWindow = scene.windows.first(where: { candidate in
+          +                  guard !candidate.isHidden,
+          +                        candidate !== self.window,
+          +                        candidate !== self.gameControlsWindow,
+          +                        let root = candidate.rootViewController else { return false }
+          +                  return NSStringFromClass(type(of: root)).contains("SDL_uikitviewcontroller")
+          +                      || NSStringFromClass(type(of: candidate)).contains("SDL_uikitwindow")
+          +              })
+          +        else { return }
+          +
+          +        for candidate in scene.windows {
+          +            print("IOS-WINDOW-DIAG class=\(NSStringFromClass(type(of: candidate))) " +
+          +                  "level=\(candidate.windowLevel.rawValue) bounds=\(candidate.bounds) " +
+          +                  "hidden=\(candidate.isHidden) opaque=\(candidate.isOpaque) " +
+          +                  "alpha=\(candidate.alpha) key=\(candidate.isKeyWindow)")
+          +        }
+          +
+          +        let keepOverlay = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
+          +            .first.map { directory in
+          +                FileManager.default.fileExists(
+          +                    atPath: directory.appendingPathComponent("HyperHLE_keep_overlay").path
+          +                )
+          +            } ?? false
+          +        if !keepOverlay {
+          +            gameControlsWindow?.isHidden = true
+          +            gameWindow.makeKey()
+          +        }
+          +        print("IOS-WINDOW-DIAG overlayHidden=\(gameControlsWindow?.isHidden ?? true) " +
+          +              "gameKey=\(gameWindow.isKeyWindow) keepOverlay=\(keepOverlay)")
+          +        timer.invalidate()
+          +        gameWindowProbe = nil
+          +    }
+          +
+               @MainActor
+               private func dismissGameControls() {
+          +        gameWindowProbe?.invalidate()
+          +        gameWindowProbe = nil
+                   gameControlsWindow?.isHidden = true
+                   gameControlsWindow?.rootViewController = nil
+                   gameControlsWindow = nil
+          diff --git a/src/frameworks/core_animation/composition.rs b/src/frameworks/core_animation/composition.rs
+          index 6fc98d6..357b099 100644
+          --- a/src/frameworks/core_animation/composition.rs
+          +++ b/src/frameworks/core_animation/composition.rs
+          @@ -290,7 +290,7 @@ unsafe fn dump_composite_diag(
+               // every five seconds for the first two minutes is enough to follow a
+               // session, and it keeps both the readback cost and the number of dump
+               // files small.
+          -    if frame != 0 && (frame % 300 != 0 || frame > 7200) {
+          +    if frame > 2 && frame != 60 && (frame % 300 != 0 || frame > 7200) {
+                   return;
+               }
+           
+          @@ -299,13 +299,23 @@ unsafe fn dump_composite_diag(
+                   ("window", host_framebuffer, viewport),
+               ];
+               for (name, framebuffer, rect) in targets {
+          +        // Record the actual target and errors, not just the intended FBO.
+          +        let _ = gles.GetError();
+          +        gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, framebuffer);
+          +        let status = gles.CheckFramebufferStatusOES(gles11::FRAMEBUFFER_OES);
+          +        let bind_error = gles.GetError();
+                   let pixels = composite_readback(gles, framebuffer, rect);
+          +        let read_error = gles.GetError();
+                   let stats = rgba_stats(&pixels);
+                   let pixel_count = rect.2 as usize * rect.3 as usize;
+                   log!(
+          -            "COMPOSITE-DIAG frame={} target={} rect=({}, {}, {}, {}) non_black={}/{} non_transparent={}/{} max={}",
+          +            "COMPOSITE-DIAG frame={} target={} fbo={:#x} status={:#x} bind_error={:#x} read_error={:#x} rect=({}, {}, {}, {}) non_black={}/{} non_transparent={}/{} max={}",
+                       frame,
+                       name,
+          +            framebuffer,
+          +            status,
+          +            bind_error,
+          +            read_error,
+                       rect.0,
+                       rect.1,
+                       rect.2,
+          @@ -317,7 +327,9 @@ unsafe fn dump_composite_diag(
+                       stats.max
+                   );
+                   let path = format!("composite-dump/{}_f{:05}.ppm", name, frame);
+          -        if std::fs::create_dir_all("composite-dump").is_ok() {
+          +        if crate::env_flag_cached!("TOUCHHLE_DUMP_COMPOSITE")
+          +            && std::fs::create_dir_all("composite-dump").is_ok()
+          +        {
+                       crate::debug::write_ppm(&path, rect.2, rect.3, &crate::debug::rgba8_to_rgb8(&pixels));
+                   }
+               }
+          @@ -971,7 +983,8 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
+                       present_frame_args.2,
+                       present_frame_args.3,
+                   );
+          -        if crate::env_flag_cached!("TOUCHHLE_DUMP_COMPOSITE") {
+          +        // Log pixel counts on iOS, without saving screenshots.
+          +        if cfg!(target_os = "ios") || crate::env_flag_cached!("TOUCHHLE_DUMP_COMPOSITE") {
+                       dump_composite_diag(
+                           gles.as_mut(),
+                           composite_framebuffer,
+          diff --git a/src/frameworks/opengles/eagl.rs b/src/frameworks/opengles/eagl.rs
+          index 9809ee6..494389b 100644
+          --- a/src/frameworks/opengles/eagl.rs
+          +++ b/src/frameworks/opengles/eagl.rs
+          @@ -2643,19 +2643,22 @@ unsafe fn read_renderbuffer(gles: &mut dyn GLES, renderbuffer: GLuint, mut pixel
+                   Instant::now().saturating_duration_since(before)
+               );
+           
+          -    if gles.is_native_es1() {
+          +    if cfg!(target_os = "ios") || gles.is_native_es1() {
+                   static READBACK_FRAMES: AtomicU32 = AtomicU32::new(0);
+                   let frame = READBACK_FRAMES.fetch_add(1, Ordering::Relaxed);
+                   if matches!(frame, 0 | 60 | 300 | 600 | 1800 | 3600) {
+                       let step = (pixel_buffer.len() / 4 / 256).max(1);
+                       let colour_samples = pixel_buffer.chunks_exact(4).step_by(step)
+                           .filter(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0).count();
+          +            let alpha_samples = pixel_buffer.chunks_exact(4).step_by(step)
+          +                .filter(|pixel| pixel[3] != 0).count();
+                       log!(
+          -                "Native ES1 readback #{}: rb={:#x} {}x{}, guest_fbo={:#x}, \
+          +                "Guest readback #{}: rb={:#x} {}x{}, guest_fbo={:#x}, \
+                            colour_attachment={:#x}, status={:#x}, app_fbo={}, \
+          -                 nonblack_samples={}",
+          +                 nonblack_samples={}, nonzero_alpha_samples={}",
+                           frame, renderbuffer, width, height, old_framebuffer,
+          -                attached_renderbuffer, framebuffer_status, use_bound_framebuffer, colour_samples
+          +                attached_renderbuffer, framebuffer_status, use_bound_framebuffer, colour_samples,
+          +                alpha_samples
+                       );
+                   }
+               }
+          DISPLAY_PATCH_END
+          git -C emulator apply --check ../ios-display.patch
+          git -C emulator apply ../ios-display.patch
+          git -C emulator diff --check
+          git -C emulator diff --stat
+
       - name: Select Xcode
         shell: bash
         run: |
@@ -397,6 +607,6 @@ jobs:
       - name: Upload the unsigned IPA
         uses: actions/upload-artifact@v4
         with:
-          name: HyperHLE-Foundation-Fix-iOS
+          name: HyperHLE-iOS-Display-Diagnostic
           path: emulator/dist/HyperHLE-iOS-unsigned.ipa
           if-no-files-found: error
