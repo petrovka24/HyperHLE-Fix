@@ -40,3 +40,710 @@ jobs:
            
           +// https://developer.apple.com/documentation/foundation/nsarray/indexesofobjects(passingtest:)
           +- (id)indexesOfObjectsPassingTest:(MutVoidPtr)block {
+          +    let opts: NSUInteger = 0;
+          +    msg![env; this indexesOfObjectsWithOptions:opts passingTest:block]
+          +}
+          +
+          +- (id)indexesOfObjectsWithOptions:(NSUInteger)opts passingTest:(MutVoidPtr)block {
+          +    const NS_ENUMERATION_REVERSE: NSUInteger = 1 << 1;
+          +    let matches: id = msg_class![env; NSMutableIndexSet new];
+          +    if !block.is_null() {
+          +        let invoke_addr: u32 = env.mem.read(block.cast::<u32>() + 3u32);
+          +        if invoke_addr != 0 {
+          +            let invoke = GuestFunction::from_addr_with_thumb_bit(invoke_addr);
+          +            let block_arg = block.cast_const();
+          +            let stop_ptr: MutPtr<u8> = env.mem.alloc(4).cast();
+          +            env.mem.write(stop_ptr, 0u8);
+          +            let count: NSUInteger = msg![env; this count];
+          +            for i in 0..count {
+          +                let idx = if opts & NS_ENUMERATION_REVERSE != 0 {
+          +                    count - 1 - i
+          +                } else {
+          +                    i
+          +                };
+          +                let obj: id = msg![env; this objectAtIndex:idx];
+          +                let matched: i8 = invoke.call_from_host(env, (block_arg, obj, idx, stop_ptr));
+          +                if matched != 0 {
+          +                    () = msg![env; matches addIndex:idx];
+          +                }
+          +                if env.mem.read(stop_ptr) != 0 {
+          +                    break;
+          +                }
+          +            }
+          +            env.mem.free(stop_ptr.cast());
+          +        }
+          +    }
+          +    let result: id = msg![env; matches copy];
+          +    release(env, matches);
+          +    autorelease(env, result)
+          +}
+          +
+           - (id)valueForKey:(id)key { // NSString*
+               let count: NSUInteger = msg![env; this count];
+               let mut result = Vec::with_capacity(count as usize);
+               for i in 0..count {
+                   let obj: id = msg![env; this objectAtIndex:i];
+                   let val: id = msg![env; obj valueForKey:key];
+          +        let val: id = if val == nil { msg_class![env; NSNull null] } else { val };
+                   retain(env, val);
+                   result.push(val);
+               }
+          diff --git a/src/frameworks/foundation/ns_dictionary.rs b/src/frameworks/foundation/ns_dictionary.rs
+          index 4ead8586..96b71e05 100644
+          --- a/src/frameworks/foundation/ns_dictionary.rs
+          +++ b/src/frameworks/foundation/ns_dictionary.rs
+          @@ -555,13 +555,40 @@ pub const CLASSES: ClassExports = objc_classes! {
+               this
+           }
+           
+          -- (id)keyEnumerator {
+          -    // 1. Получаем все ключи словаря в виде объекта NSArray
+          -    let keys: id = msg![env; this allKeys];
+          +// These conveniences belong to the abstract class so guest subclasses
+          +// implementing the public primitive methods inherit them too.
+          +// https://developer.apple.com/documentation/foundation/nsdictionary
+          +- (id)objectForKeyedSubscript:(id)key {
+          +    msg![env; this objectForKey:key]
+          +}
+           
+          -    // 2. Возвращаем готовый энумератор массива (он уже честно реализован в
+          -    // ns_array.rs)
+          -    msg![env; keys objectEnumerator]
+          +- (id)allKeys {
+          +    let enumerator: id = msg![env; this keyEnumerator];
+          +    let mut keys = Vec::new();
+          +    loop {
+          +        let key: id = msg![env; enumerator nextObject];
+          +        if key == nil {
+          +            break;
+          +        }
+          +        keys.push(retain(env, key));
+          +    }
+          +    let array = ns_array::from_vec(env, keys);
+          +    autorelease(env, array)
+          +}
+          +
+          +- (id)allValues {
+          +    let keys: id = msg![env; this allKeys];
+          +    let count: NSUInteger = msg![env; keys count];
+          +    let mut values = Vec::with_capacity(count as usize);
+          +    for i in 0..count {
+          +        let key: id = msg![env; keys objectAtIndex:i];
+          +        let value: id = msg![env; this objectForKey:key];
+          +        if value != nil {
+          +            values.push(retain(env, value));
+          +        }
+          +    }
+          +    let array = ns_array::from_vec(env, values);
+          +    autorelease(env, array)
+           }
+           
+           - (id)objectEnumerator {
+          @@ -1070,6 +1097,14 @@ pub const CLASSES: ClassExports = objc_classes! {
+               res
+           }
+           
+          +- (())setObject:(id)object forKeyedSubscript:(id)key {
+          +    if object == nil {
+          +        () = msg![env; this removeObjectForKey:key];
+          +    } else {
+          +        () = msg![env; this setObject:object forKey:key];
+          +    }
+          +}
+          +
+           // РЕАЛИЗАЦИЯ УДАЛЕНИЯ ПО МАССИВУ КЛЮЧЕЙ
+           - (())removeObjectsForKeys:(id)key_array { // NSArray *
+               if key_array == nil {
+          @@ -1219,12 +1254,9 @@ pub const CLASSES: ClassExports = objc_classes! {
+               res
+           }
+           
+          -// Objective-C 2.0 subscripting: `dict[key]` lowers to a call to
+          -// `-objectForKeyedSubscript:`. Apple's NSDictionary forwards directly to
+          -// `-objectForKey:`. See
+          -// <https://developer.apple.com/documentation/foundation/nsdictionary/1408301-objectforkeyedsubscript>.
+          -- (id)objectForKeyedSubscript:(id)key {
+          -    msg![env; this objectForKey:key]
+          +- (id)keyEnumerator {
+          +    let keys: id = msg![env; this allKeys];
+          +    msg![env; keys objectEnumerator]
+           }
+           
+           - (id)allKeys {
+          @@ -1450,23 +1482,9 @@ pub const CLASSES: ClassExports = objc_classes! {
+               res
+           }
+           
+          -// Objective-C 2.0 dictionary subscripting:
+          -//   `dict[key]`        → `-objectForKeyedSubscript:`
+          -//   `dict[key] = obj`  → `-setObject:forKeyedSubscript:`
+          -// Apple's reference implementation forwards both to the keyed
+          -// `-objectForKey:` / `-setObject:forKey:` family; if `obj` is nil the
+          -// setter removes the key instead. See
+          -// <https://developer.apple.com/documentation/foundation/nsmutabledictionary/1410865-setobject>.
+          -- (id)objectForKeyedSubscript:(id)key {
+          -    msg![env; this objectForKey:key]
+          -}
+          -
+          -- (())setObject:(id)object forKeyedSubscript:(id)key {
+          -    if object == nil {
+          -        () = msg![env; this removeObjectForKey:key];
+          -    } else {
+          -        () = msg![env; this setObject:object forKey:key];
+          -    }
+          +- (id)keyEnumerator {
+          +    let keys: id = msg![env; this allKeys];
+          +    msg![env; keys objectEnumerator]
+           }
+           
+           // NSCoding implementation
+          diff --git a/src/frameworks/foundation/ns_object.rs b/src/frameworks/foundation/ns_object.rs
+          index c6f5a67e..b5702f4f 100644
+          --- a/src/frameworks/foundation/ns_object.rs
+          +++ b/src/frameworks/foundation/ns_object.rs
+          @@ -542,6 +542,11 @@ pub const CLASSES: ClassExports = objc_classes! {
+               env.objc.dealloc_object(this, &mut env.mem)
+           }
+           
+          +// NSObject's identity getter is also used by key-value coding ("self").
+          +- (id)self {
+          +    this
+          +}
+          +
+           - (Class)class {
+               ObjC::read_isa(this, &env.mem)
+           }
+          diff --git a/tests/TestApp_source/cli_tests.m b/tests/TestApp_source/cli_tests.m
+          index 7c7e114c..25cc1706 100644
+          --- a/tests/TestApp_source/cli_tests.m
+          +++ b/tests/TestApp_source/cli_tests.m
+          @@ -9167,6 +9167,90 @@ int test_CTFont_descriptor_attribute_merging(void);
+           int test_CTTypesetter_ranges_utf16_metrics(void);
+           
+           // clang-format off
+          +// Regression: a guest dictionary subclass supplies only the primitives
+          +// required by NSDictionary's subclassing contract.
+          +extern id class_createInstance(Class cls, size_t extraBytes);
+          +@interface NSDictionary (CollectionCompatibilityTest)
+          +- (id)allKeys;
+          +- (id)allValues;
+          +- (id)objectForKeyedSubscript:(id)key;
+          +@end
+          +@interface NSArray (CollectionCompatibilityTest)
+          +- (id)objectEnumerator;
+          +- (id)indexesOfObjectsPassingTest:(const void *)block;
+          +- (id)indexesOfObjectsWithOptions:(NSUInteger)options passingTest:(const void *)block;
+          +@end
+          +@interface NSObject (CollectionCompatibilityTest)
+          +- (id)valueForKey:(id)key;
+          +- (BOOL)containsIndex:(NSUInteger)index;
+          +@end
+          +
+          +@interface PrimitiveDictionaryProbe : NSDictionary
+          +@end
+          +@implementation PrimitiveDictionaryProbe
+          +- (NSUInteger)count { return 2; }
+          +- (id)objectForKey:(id)key {
+          +  if ([key isEqual:@"alpha"]) return @"A";
+          +  if ([key isEqual:@"beta"]) return @"B";
+          +  return nil;
+          +}
+          +- (id)keyEnumerator {
+          +  return [[NSArray arrayWithObjects:@"alpha", @"beta", nil] objectEnumerator];
+          +}
+          +@end
+          +
+          +static int test_guest_dictionary_conveniences(void) {
+          +  id dict = class_createInstance([PrimitiveDictionaryProbe class], 0);
+          +  NSArray *keys = [dict allKeys];
+          +  NSArray *values = [dict allValues];
+          +  int result = 0;
+          +  if (![keys isEqualToArray:[NSArray arrayWithObjects:@"alpha", @"beta", nil]])
+          +    result = -1;
+          +  else if (![values isEqualToArray:[NSArray arrayWithObjects:@"A", @"B", nil]])
+          +    result = -2;
+          +  else if (![[dict objectForKeyedSubscript:@"beta"] isEqual:@"B"])
+          +    result = -3;
+          +  else if ([dict objectForKeyedSubscript:@"missing"] != nil)
+          +    result = -4;
+          +  [dict release];
+          +  return result;
+          +}
+          +
+          +static int test_kvc_self_identity(void) {
+          +  NSNumber *number = [NSNumber numberWithInt:7];
+          +  return [number valueForKey:@"self"] == number ? 0 : -1;
+          +}
+          +
+          +// Construct the 32-bit block ABI explicitly for the legacy SDK.
+          +struct IndexPredicateProbe {
+          +  void *isa;
+          +  unsigned int flags, reserved;
+          +  signed char (*invoke)(const struct IndexPredicateProbe *, id, NSUInteger,
+          +                        signed char *);
+          +  void *descriptor;
+          +  int stop_at_two;
+          +};
+          +static signed char index_predicate(const struct IndexPredicateProbe *block,
+          +                                  id obj, NSUInteger index, signed char *stop) {
+          +  (void)obj;
+          +  if (block->stop_at_two && index == 2) *stop = 1;
+          +  return (index % 2) == 0;
+          +}
+          +static int test_array_indexes_passing_test(void) {
+          +  NSArray *array = [NSArray arrayWithObjects:@"a", @"b", @"c", @"d", nil];
+          +  struct IndexPredicateProbe block = {NULL, 0, 0, index_predicate, NULL, 0};
+          +  id matches = [array indexesOfObjectsPassingTest:&block];
+          +  if ([matches count] != 2 || ![matches containsIndex:0] ||
+          +      ![matches containsIndex:2])
+          +    return -1;
+          +  block.stop_at_two = 1;
+          +  matches = [array indexesOfObjectsWithOptions:2 passingTest:&block];
+          +  if ([matches count] != 1 || ![matches containsIndex:2])
+          +    return -2;
+          +  matches = [[NSArray array] indexesOfObjectsPassingTest:&block];
+          +  return matches != nil && [matches count] == 0 ? 0 : -3;
+          +}
+          +
+           // Tests marked XFUNC_DEF assert behaviour that PR #259 ("fix testapp
+           // failures") added and that its revert (24a2107) removed again, because the
+           // audio work in that PR made Talking Tom Gold Run hang. They are still run and
+          @@ -9297,6 +9381,9 @@ struct {
+               FUNC_DEF(test_CFTimeZone_notification_name),
+               FUNC_DEF(test_NSNetServices_error_keys),
+               FUNC_DEF(test_dictionary_class_keys),
+          +    FUNC_DEF(test_guest_dictionary_conveniences),
+          +    FUNC_DEF(test_kvc_self_identity),
+          +    FUNC_DEF(test_array_indexes_passing_test),
+               FUNC_DEF(test_cxa_finalize_callbacks),
+               FUNC_DEF(test_CFUUIDCreateString_ownership),
+               FUNC_DEF(test_aligned_heap_allocations),
+          FOUNDATION_PATCH_END
+          git -C emulator apply --check ../compat.patch
+          git -C emulator apply ../compat.patch
+          cat > ui-compat.patch <<'UI_PATCH_END'
+          --- a/src/frameworks/foundation/ns_value.rs
+          +++ b/src/frameworks/foundation/ns_value.rs
+          @@ -49,6 +49,7 @@
+           #[derive(Default)]
+           pub struct State {
+               encodings: HashMap<&'static str, ConstPtr<u8>>,
+          +    boolean_singletons: [Option<id>; 2],
+           }
+           
+           #[derive(Debug)]
+          @@ -383,6 +384,28 @@
+               }
+           }
+           
+          +// NSNumber booleans and the CFBoolean constants are the same immortal objects.
+          +pub(crate) fn boolean_singleton(env: &mut Environment, value: bool) -> id {
+          +    let index = value as usize;
+          +    if let Some(object) = env.framework_state.foundation.ns_value.boolean_singletons[index] {
+          +        return object;
+          +    }
+          +    let class = env.objc.get_known_class("NSNumber", &mut env.mem);
+          +    let object = env.objc.alloc_static_object(
+          +        class, Box::new(NSNumberHostObject::Bool(value)), &mut env.mem,
+          +    );
+          +    env.framework_state.foundation.ns_value.boolean_singletons[index] = Some(object);
+          +    object
+          +}
+          +
+          +pub(crate) fn is_boolean_object(env: &Environment, object: id) -> bool {
+          +    matches!(
+          +        env.objc.get_host_object(object)
+          +            .and_then(|host| host.as_any().downcast_ref::<NSNumberHostObject>()),
+          +        Some(NSNumberHostObject::Bool(_))
+          +    )
+          +}
+          +
+           pub const CLASSES: ClassExports = objc_classes! {
+           
+           (env, this, _cmd);
+          @@ -814,8 +837,10 @@
+           }
+           
+           + (id)numberWithBool:(bool)value {
+          -    // TODO: for greater efficiency we could return a static-lifetime value
+          -
+          +    let class = env.objc.get_known_class("NSNumber", &mut env.mem);
+          +    if this == class {
+          +        return boolean_singleton(env, value);
+          +    }
+               let new: id = msg![env; this alloc];
+               let new: id = msg![env; new initWithBool:value];
+               autorelease(env, new)
+          --- a/src/frameworks/core_foundation/cf_number.rs
+          +++ b/src/frameworks/core_foundation/cf_number.rs
+          @@ -230,8 +230,7 @@
+               (
+                   "_kCFBooleanFalse",
+                   HostConstant::Custom(|env| {
+          -            let num = msg_class![env; NSNumber alloc];
+          -            let num: id = msg![env; num initWithBool:false];
+          +            let num = crate::frameworks::foundation::ns_value::boolean_singleton(env, false);
+                       // Apparently, it's a pointer to pointer
+                       env.mem.alloc_and_write(num).cast_void().cast_const()
+                   }),
+          @@ -239,8 +238,7 @@
+               (
+                   "_kCFBooleanTrue",
+                   HostConstant::Custom(|env| {
+          -            let num = msg_class![env; NSNumber alloc];
+          -            let num: id = msg![env; num initWithBool:true];
+          +            let num = crate::frameworks::foundation::ns_value::boolean_singleton(env, true);
+                       // Apparently, it's a pointer to pointer
+                       env.mem.alloc_and_write(num).cast_void().cast_const()
+                   }),
+          --- a/src/frameworks/core_foundation/cf_type.rs
+          +++ b/src/frameworks/core_foundation/cf_type.rs
+          @@ -84,7 +84,24 @@
+                   log_dbg!("CFGetTypeID: called with null, returning 0");
+                   return 0;
+               }
+          +    if crate::frameworks::foundation::ns_value::is_boolean_object(env, cf) {
+          +        return CFBooleanGetTypeID(env);
+          +    }
+               let class: Class = msg![env; cf class];
+          +    if class.is_null() {
+          +        return 0;
+          +    }
+          +    // Toll-free bridged class clusters have the same CF type ID, even
+          +    // when the Objective-C object is a mutable or private concrete subclass.
+          +    for name in ["NSString", "NSDictionary", "NSArray", "NSNumber", "NSData", "NSURL"] {
+          +        let base = env.objc.get_known_class(name, &mut env.mem);
+          +        if env.objc.class_is_subclass_of(class, base) {
+          +            if class != base && crate::env_flag_cached!("TOUCHHLE_TRACE_UI_ATTACH") {
+          +                log_once!("CF-TYPE-DIAG normalized a Foundation class-cluster type ID");
+          +            }
+          +            return base.to_bits() as CFTypeID;
+          +        }
+          +    }
+               class.to_bits() as CFTypeID
+           }
+           
+          @@ -112,9 +129,9 @@
+               class.to_bits() as CFTypeID
+           }
+           
+          -pub fn CFBooleanGetTypeID(env: &mut Environment) -> CFTypeID {
+          -    let class: Class = msg_class![env; NSNumber class];
+          -    class.to_bits() as CFTypeID
+          +pub fn CFBooleanGetTypeID(_env: &mut Environment) -> CFTypeID {
+          +    // Distinct from CFNumber; class pointers cannot equal this reserved ID.
+          +    1
+           }
+           
+           pub fn CFDataGetTypeID(env: &mut Environment) -> CFTypeID {
+          --- a/src/frameworks/foundation/ns_object_kvc.rs
+          +++ b/src/frameworks/foundation/ns_object_kvc.rs
+          @@ -326,6 +326,39 @@
+               Some(boxed)
+           }
+           
+          +// Store scalar ivars using their actual guest ABI width, not an id pointer.
+          +pub(super) fn write_kvc_numeric_ivar(
+          +    env: &mut Environment,
+          +    ptr: crate::mem::MutPtr<crate::mem::GuestUSize>,
+          +    encoding: u8,
+          +    value: id,
+          +) -> bool {
+          +    macro_rules! put {
+          +        ($ty:ty, $selector:ident) => {{
+          +            let v: $ty = msg![env; value $selector];
+          +            env.mem.write(ptr.cast(), v);
+          +        }};
+          +    }
+          +    match encoding {
+          +        b'B' => {
+          +            let v: bool = msg![env; value boolValue];
+          +            env.mem.write(ptr.cast::<u8>(), u8::from(v));
+          +        }
+          +        b'c' => put!(i8, charValue),
+          +        b'C' => put!(u8, unsignedCharValue),
+          +        b's' => put!(i16, shortValue),
+          +        b'S' => put!(u16, unsignedShortValue),
+          +        b'i' | b'l' => put!(i32, intValue),
+          +        b'I' | b'L' => put!(u32, unsignedIntValue),
+          +        b'q' => put!(i64, longLongValue),
+          +        b'Q' => put!(u64, unsignedLongLongValue),
+          +        b'f' => put!(f32, floatValue),
+          +        b'd' => put!(f64, doubleValue),
+          +        _ => return false,
+          +    }
+          +    true
+          +}
+          +
+           pub(super) fn kvc_setter_argument_type(
+               env: &mut Environment,
+               class: Class,
+          --- a/src/frameworks/foundation/ns_object.rs
+          +++ b/src/frameworks/foundation/ns_object.rs
+          @@ -28,7 +28,7 @@
+           mod kvc_helpers;
+           use self::kvc_helpers::{
+               box_kvc_getter_result, box_kvc_ivar_value, kvc_setter_argument_encoding,
+          -    send_numeric_kvc_setter, send_nsvalue_kvc_setter,
+          +    send_numeric_kvc_setter, send_nsvalue_kvc_setter, write_kvc_numeric_ivar,
+           };
+           
+           // Хранилище для отмененных таймеров (target, имя селектора в виде строки)
+          @@ -699,15 +699,30 @@
+                   .register_host_selector("accessInstanceVariablesDirectly".to_string(), &mut env.mem);
+               let access_ivars: bool = msg_send(env, (class, access_sel));
+               if access_ivars {
+          -        if let Some(ivar_ptr) = env.objc
+          -            .object_lookup_ivar(&env.mem, this, &format!("_{key_string}"))
+          -            .or_else(|| env.objc.object_lookup_ivar(&env.mem, this, &format!("_is{camel_case_key_string}")))
+          -            .or_else(|| env.objc.object_lookup_ivar(&env.mem, this, &format!("{key_string}")))
+          -            .or_else(|| env.objc.object_lookup_ivar(&env.mem, this, &format!("is{camel_case_key_string}")))
+          +        if let Some((ivar_ptr, encoding)) = env.objc
+          +            .object_lookup_ivar_with_type(&env.mem, this, &format!("_{key_string}"))
+          +            .or_else(|| env.objc.object_lookup_ivar_with_type(&env.mem, this, &format!("_is{camel_case_key_string}")))
+          +            .or_else(|| env.objc.object_lookup_ivar_with_type(&env.mem, this, &format!("{key_string}")))
+          +            .or_else(|| env.objc.object_lookup_ivar_with_type(&env.mem, this, &format!("is{camel_case_key_string}")))
+                   {
+          -            retain(env, value);
+          -            env.mem.write(ivar_ptr.cast(), value);
+          -            return;
+          +            let kind = encoding.iter().copied()
+          +                .find(|c| !matches!(*c, b'r' | b'n' | b'N' | b'o' | b'O' | b'R' | b'V'));
+          +            if let Some(code) = kind {
+          +                if is_number && write_kvc_numeric_ivar(env, ivar_ptr, code, value) {
+          +                    if crate::env_flag_cached!("TOUCHHLE_TRACE_UI_ATTACH") {
+          +                        log!("KVC-DIAG wrote scalar key {:?} as {:?}", key_string, code as char);
+          +                    }
+          +                    return;
+          +                }
+          +            }
+          +            if kind.is_none() || matches!(kind, Some(b'@' | b'#')) {
+          +                // Leave the legacy semantics of object and untyped ivars unchanged.
+          +                retain(env, value);
+          +                env.mem.write(ivar_ptr.cast(), value);
+          +                return;
+          +            }
+          +            log!("KVC-DIAG unsupported direct ivar key {:?} type {:?}; avoiding pointer write",
+          +                key_string, String::from_utf8_lossy(&encoding));
+                   }
+               }
+           
+          --- a/src/frameworks/uikit/ui_view/ui_window.rs
+          +++ b/src/frameworks/uikit/ui_view/ui_window.rs
+          @@ -40,6 +40,17 @@
+               /// is retained while the window holds it, mirroring Apple's documented
+               /// strong-property semantics.
+               pub root_view_controllers: HashMap<id, id>,
+          +    window_levels: HashMap<id, f32>,
+          +}
+          +
+          +// Keep the shared compositor and hit-test order back-to-front.
+          +fn sort_windows_by_level(state: &mut State) {
+          +    let levels = &state.window_levels;
+          +    state.windows.sort_by(|a, b| {
+          +        let a = levels.get(a).copied().unwrap_or(0.0);
+          +        let b = levels.get(b).copied().unwrap_or(0.0);
+          +        a.total_cmp(&b)
+          +    });
+           }
+           
+           /// A fullscreen window must cover the native screen before UIKit rotates its
+          @@ -199,11 +210,18 @@
+               crate::frameworks::uikit::ui_touch::send_event_to_views(env, this, event);
+           }
+           
+          -// UIWindow levels are only relevant when multiple windows overlap. The
+          -// compositor already draws windows in insertion order, so retain the value
+          -// for API compatibility without changing the single-screen ordering.
+          -- (())setWindowLevel:(f32)_level { }
+          -- (f32)windowLevel { 0.0 }
+          +- (())setWindowLevel:(f32)level {
+          +    if !level.is_finite() { return; }
+          +    let state = &mut env.framework_state.uikit.ui_view.ui_window;
+          +    state.window_levels.insert(this, if level == 0.0 { 0.0 } else { level });
+          +    sort_windows_by_level(state);
+          +    if crate::env_flag_cached!("TOUCHHLE_TRACE_UI_ATTACH") {
+          +        log!("UI-DIAG window {:?} level={} order={:?}", this, level, state.windows);
+          +    }
+          +}
+          +- (f32)windowLevel {
+          +    env.framework_state.uikit.ui_view.ui_window.window_levels.get(&this).copied().unwrap_or(0.0)
+          +}
+           
+           // Early UIKit paired this initializer with setContentView:.
+           - (id)initWithContentRect:(CGRect)rect {
+          @@ -217,8 +235,10 @@
+               // a notification.
+               () = msg_super![env; this setHidden:true];
+           
+          -    let list = &mut env.framework_state.uikit.ui_view.ui_window.windows;
+          -    list.push(this);
+          +    let state = &mut env.framework_state.uikit.ui_view.ui_window;
+          +    state.windows.push(this);
+          +    sort_windows_by_level(state);
+          +    let list = &state.windows;
+               log_dbg!(
+                   "New window: {:?}. New list of all windows: {:?}",
+                   this,
+          @@ -259,8 +279,10 @@
+                   () = msg![env; this setFrame:screen_bounds];
+               }
+           
+          -    let list = &mut env.framework_state.uikit.ui_view.ui_window.windows;
+          -    list.push(this);
+          +    let state = &mut env.framework_state.uikit.ui_view.ui_window;
+          +    state.windows.push(this);
+          +    sort_windows_by_level(state);
+          +    let list = &state.windows;
+               log_dbg!(
+                   "New window: {:?}. New list of all windows: {:?}",
+                   this,
+          @@ -288,7 +310,9 @@
+               {
+                   release(env, root_vc);
+               }
+          -    let list = &mut env.framework_state.uikit.ui_view.ui_window.windows;
+          +    let state = &mut env.framework_state.uikit.ui_view.ui_window;
+          +    state.window_levels.remove(&this);
+          +    let list = &mut state.windows;
+               // A window may be deallocated without ever being registered (e.g.
+               // `[[UIWindow alloc] init]`, which skips both designated initializers).
+               // Never panic on guest-driven paths.
+          @@ -359,6 +383,9 @@
+               () = msg![env; center postNotificationName:notif_name object:this userInfo:nil];
+           
+               log_dbg!("[(UIWindow*){:?} setHidden:{:?}]", this, is_hidden);
+          +    if crate::env_flag_cached!("TOUCHHLE_TRACE_UI_ATTACH") {
+          +        log!("UI-DIAG window {:?} hidden={}", this, is_hidden);
+          +    }
+           }
+           
+           // UIKit dispatches these hooks separately from the notifications.
+          @@ -419,6 +446,7 @@
+                   list.push(w);
+               }
+           
+          +    sort_windows_by_level(&mut env.framework_state.uikit.ui_view.ui_window);
+               () = msg![env; this makeKeyWindow];
+               () = msg![env; this setHidden:false];
+           }
+          --- a/src/frameworks/uikit/ui_view.rs
+          +++ b/src/frameworks/uikit/ui_view.rs
+          @@ -1683,6 +1683,13 @@
+           
+           - (())addSubview:(id)view {
+               if view == nil { return; }
+          +    if crate::env_flag_cached!("TOUCHHLE_TRACE_UI_ATTACH") {
+          +        let parent_class = ObjC::read_isa(this, &env.mem);
+          +        let child_class = ObjC::read_isa(view, &env.mem);
+          +        log!("UI-DIAG addSubview {} {:?} -> {} {:?}",
+          +            env.objc.try_get_class_name(child_class).unwrap_or("<unknown>"), view,
+          +            env.objc.try_get_class_name(parent_class).unwrap_or("<unknown>"), this);
+          +    }
+           
+               // Doodle Jump launch cross-promo workaround.
+               //
+          @@ -1881,6 +1888,10 @@
+               let &mut UIViewHostObject { ref mut superview, layer: this_layer, .. } = env.objc.borrow_mut(this);
+               let superview = std::mem::take(superview);
+               if superview == nil { return; }
+          +    if crate::env_flag_cached!("TOUCHHLE_TRACE_UI_ATTACH") {
+          +        let cls = ObjC::read_isa(this, &env.mem);
+          +        log!("UI-DIAG removeFromSuperview {} {:?} from {:?}", env.objc.try_get_class_name(cls).unwrap_or("<unknown>"), this, superview);
+          +    }
+               let _: () = msg![env; this_layer removeFromSuperlayer];
+           
+               let superview_obj = env.objc.borrow_mut::<UIViewHostObject>(superview);
+          --- a/src/frameworks/uikit/ui_nib.rs
+          +++ b/src/frameworks/uikit/ui_nib.rs
+          @@ -504,6 +504,9 @@
+           };
+           
+           fn load_nib_file(env: &mut Environment, ui_nib: id, path: GuestPathBuf) -> Result<id, ()> {
+          +    if crate::env_flag_cached!("TOUCHHLE_TRACE_UI_ATTACH") {
+          +        log!("UI-DIAG loading nib {:?}", path);
+          +    }
+               let path_str = ns_string::from_rust_string(env, path.as_str().to_string());
+               let mut ns_data: id = msg_class![env; NSData dataWithContentsOfFile:path_str];
+           
+          --- a/src/frameworks/opengles/gles_guest.rs
+          +++ b/src/frameworks/opengles/gles_guest.rs
+          @@ -4027,6 +4027,10 @@
+               let fix_filter = env.options.fix_texture_min_filter && level == 0;
+               with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
+                   let bound_texture = current_bound_texture(gles, target);
+          +        if crate::env_flag_cached!("TOUCHHLE_TRACE_TEX") {
+          +            log!("TEX-DIAG glTexImage2D bound={:?} target={:#x} level={} {}x{} internal={:#x} format={:#x} type={:#x} null={}",
+          +                bound_texture, target, level, width, height, internalformat, format, type_, pixels.is_null());
+          +        }
+                   let storage_size = texture_level_bytes(width, height, format, type_);
+                   let pixels = if pixels.is_null() {
+                       std::ptr::null()
+          @@ -4178,6 +4182,10 @@
+                   };
+                   let emulate_pvrtc = crate::gles::util::pvrtc_format_properties(internalformat).is_some()
+                       && !gles.pvrtc_native();
+          +        if crate::env_flag_cached!("TOUCHHLE_TRACE_TEX") {
+          +            log!("TEX-DIAG compressed bound={:?} level={} {}x{} format={:#x} software_pvrtc={}",
+          +                bound_texture, level, width, height, internalformat, emulate_pvrtc);
+          +        }
+                   // PVRTC storage allocated with no data: desktop GL can't honour the
+                   // PVRTC internalformat, so our decode path uploads RGBA instead.
+                   // Mirror that for the allocate-only case by reserving RGBA storage of
+          UI_PATCH_END
+          git -C emulator apply --check ../ui-compat.patch
+          git -C emulator apply ../ui-compat.patch
+          git -C emulator diff --check
+          git -C emulator diff --stat
+          for try in 1 2 3; do
+            git -C emulator submodule update --init --recursive && break
+            if [ "$try" = 3 ]; then exit 1; fi
+            sleep $((try * 10))
+          done
+
+      - name: Rust stable
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc -V
+
+      - name: Setup CMake
+        uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "~3.29.0"
+
+      - name: Download Boost 1.81
+        working-directory: emulator
+        shell: pwsh
+        run: |
+          curl.exe -fL --retry 5 --retry-all-errors -o boost.7z https://archives.boost.io/release/1.81.0/source/boost_1_81_0.7z
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          7z x boost.7z -ovendor
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Move-Item vendor/boost_1_81_0 vendor/boost
+
+      - name: Build patched Windows executable
+        working-directory: emulator
+        shell: bash
+        run: cargo build --release --locked --bin HyperHLE
+
+      - name: Stage files
+        shell: bash
+        run: |
+          mkdir -p result
+          cp emulator/target/release/HyperHLE.exe result/
+          cp compat.patch result/
+          cp ui-compat.patch result/
+
+      - name: Upload executable and patch
+        uses: actions/upload-artifact@v4
+        with:
+          name: HyperHLE-UI-Diagnostics-Windows
+          path: result/
+          if-no-files-found: error
+
+      - name: Run Rust unit tests
+        working-directory: emulator
+        shell: bash
+        run: cargo test --release --locked --lib
