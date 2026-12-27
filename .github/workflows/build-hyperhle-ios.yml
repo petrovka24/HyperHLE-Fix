@@ -1,4 +1,4 @@
-name: Build HyperHLE for iPhone (native UI, keyboard, 60 FPS)
+name: Build HyperHLE for iOS (PC fixes + native UI v2)
 
 on:
   workflow_dispatch:
@@ -12,7 +12,7 @@ permissions:
 jobs:
   ios:
     runs-on: macos-15-intel
-    timeout-minutes: 90
+    timeout-minutes: 150
     env:
       CARGO_PROFILE_RELEASE_LTO: thin
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
@@ -22,9 +22,10 @@ jobs:
         run: |
           set -euo pipefail
           git -c core.autocrlf=false clone --filter=blob:none --no-checkout https://github.com/KlugKlugTG/HyperHLE-Reborn.git emulator
+          git -C emulator config core.autocrlf false
           git -C emulator checkout --detach 9450451241c8955c1f7860c93114995ef9d902a1
 
-      - name: Apply the same Foundation patch as Windows
+      - name: Apply Foundation, UI and popover compatibility patches
         shell: bash
         run: |
           set -euo pipefail
@@ -320,16 +321,957 @@ jobs:
           FOUNDATION_PATCH_END
           git -C emulator apply --check ../compat.patch
           git -C emulator apply ../compat.patch
+          cat > ui-compat.patch <<'UI_PATCH_END'
+          --- a/src/frameworks/foundation/ns_value.rs
+          +++ b/src/frameworks/foundation/ns_value.rs
+          @@ -49,6 +49,7 @@
+           #[derive(Default)]
+           pub struct State {
+               encodings: HashMap<&'static str, ConstPtr<u8>>,
+          +    boolean_singletons: [Option<id>; 2],
+           }
+           
+           #[derive(Debug)]
+          @@ -383,6 +384,28 @@
+               }
+           }
+           
+          +// NSNumber booleans and the CFBoolean constants are the same immortal objects.
+          +pub(crate) fn boolean_singleton(env: &mut Environment, value: bool) -> id {
+          +    let index = value as usize;
+          +    if let Some(object) = env.framework_state.foundation.ns_value.boolean_singletons[index] {
+          +        return object;
+          +    }
+          +    let class = env.objc.get_known_class("NSNumber", &mut env.mem);
+          +    let object = env.objc.alloc_static_object(
+          +        class, Box::new(NSNumberHostObject::Bool(value)), &mut env.mem,
+          +    );
+          +    env.framework_state.foundation.ns_value.boolean_singletons[index] = Some(object);
+          +    object
+          +}
+          +
+          +pub(crate) fn is_boolean_object(env: &Environment, object: id) -> bool {
+          +    matches!(
+          +        env.objc.get_host_object(object)
+          +            .and_then(|host| host.as_any().downcast_ref::<NSNumberHostObject>()),
+          +        Some(NSNumberHostObject::Bool(_))
+          +    )
+          +}
+          +
+           pub const CLASSES: ClassExports = objc_classes! {
+           
+           (env, this, _cmd);
+          @@ -814,8 +837,10 @@
+           }
+           
+           + (id)numberWithBool:(bool)value {
+          -    // TODO: for greater efficiency we could return a static-lifetime value
+          -
+          +    let class = env.objc.get_known_class("NSNumber", &mut env.mem);
+          +    if this == class {
+          +        return boolean_singleton(env, value);
+          +    }
+               let new: id = msg![env; this alloc];
+               let new: id = msg![env; new initWithBool:value];
+               autorelease(env, new)
+          --- a/src/frameworks/core_foundation/cf_number.rs
+          +++ b/src/frameworks/core_foundation/cf_number.rs
+          @@ -230,8 +230,7 @@
+               (
+                   "_kCFBooleanFalse",
+                   HostConstant::Custom(|env| {
+          -            let num = msg_class![env; NSNumber alloc];
+          -            let num: id = msg![env; num initWithBool:false];
+          +            let num = crate::frameworks::foundation::ns_value::boolean_singleton(env, false);
+                       // Apparently, it's a pointer to pointer
+                       env.mem.alloc_and_write(num).cast_void().cast_const()
+                   }),
+          @@ -239,8 +238,7 @@
+               (
+                   "_kCFBooleanTrue",
+                   HostConstant::Custom(|env| {
+          -            let num = msg_class![env; NSNumber alloc];
+          -            let num: id = msg![env; num initWithBool:true];
+          +            let num = crate::frameworks::foundation::ns_value::boolean_singleton(env, true);
+                       // Apparently, it's a pointer to pointer
+                       env.mem.alloc_and_write(num).cast_void().cast_const()
+                   }),
+          --- a/src/frameworks/core_foundation/cf_type.rs
+          +++ b/src/frameworks/core_foundation/cf_type.rs
+          @@ -84,7 +84,24 @@
+                   log_dbg!("CFGetTypeID: called with null, returning 0");
+                   return 0;
+               }
+          +    if crate::frameworks::foundation::ns_value::is_boolean_object(env, cf) {
+          +        return CFBooleanGetTypeID(env);
+          +    }
+               let class: Class = msg![env; cf class];
+          +    if class.is_null() {
+          +        return 0;
+          +    }
+          +    // Toll-free bridged class clusters have the same CF type ID, even
+          +    // when the Objective-C object is a mutable or private concrete subclass.
+          +    for name in ["NSString", "NSDictionary", "NSArray", "NSNumber", "NSData", "NSURL"] {
+          +        let base = env.objc.get_known_class(name, &mut env.mem);
+          +        if env.objc.class_is_subclass_of(class, base) {
+          +            if class != base && crate::env_flag_cached!("TOUCHHLE_TRACE_UI_ATTACH") {
+          +                log_once!("CF-TYPE-DIAG normalized a Foundation class-cluster type ID");
+          +            }
+          +            return base.to_bits() as CFTypeID;
+          +        }
+          +    }
+               class.to_bits() as CFTypeID
+           }
+           
+          @@ -112,9 +129,9 @@
+               class.to_bits() as CFTypeID
+           }
+           
+          -pub fn CFBooleanGetTypeID(env: &mut Environment) -> CFTypeID {
+          -    let class: Class = msg_class![env; NSNumber class];
+          -    class.to_bits() as CFTypeID
+          +pub fn CFBooleanGetTypeID(_env: &mut Environment) -> CFTypeID {
+          +    // Distinct from CFNumber; class pointers cannot equal this reserved ID.
+          +    1
+           }
+           
+           pub fn CFDataGetTypeID(env: &mut Environment) -> CFTypeID {
+          --- a/src/frameworks/foundation/ns_object_kvc.rs
+          +++ b/src/frameworks/foundation/ns_object_kvc.rs
+          @@ -326,6 +326,39 @@
+               Some(boxed)
+           }
+           
+          +// Store scalar ivars using their actual guest ABI width, not an id pointer.
+          +pub(super) fn write_kvc_numeric_ivar(
+          +    env: &mut Environment,
+          +    ptr: crate::mem::MutPtr<crate::mem::GuestUSize>,
+          +    encoding: u8,
+          +    value: id,
+          +) -> bool {
+          +    macro_rules! put {
+          +        ($ty:ty, $selector:ident) => {{
+          +            let v: $ty = msg![env; value $selector];
+          +            env.mem.write(ptr.cast(), v);
+          +        }};
+          +    }
+          +    match encoding {
+          +        b'B' => {
+          +            let v: bool = msg![env; value boolValue];
+          +            env.mem.write(ptr.cast::<u8>(), u8::from(v));
+          +        }
+          +        b'c' => put!(i8, charValue),
+          +        b'C' => put!(u8, unsignedCharValue),
+          +        b's' => put!(i16, shortValue),
+          +        b'S' => put!(u16, unsignedShortValue),
+          +        b'i' | b'l' => put!(i32, intValue),
+          +        b'I' | b'L' => put!(u32, unsignedIntValue),
+          +        b'q' => put!(i64, longLongValue),
+          +        b'Q' => put!(u64, unsignedLongLongValue),
+          +        b'f' => put!(f32, floatValue),
+          +        b'd' => put!(f64, doubleValue),
+          +        _ => return false,
+          +    }
+          +    true
+          +}
+          +
+           pub(super) fn kvc_setter_argument_type(
+               env: &mut Environment,
+               class: Class,
+          --- a/src/frameworks/foundation/ns_object.rs
+          +++ b/src/frameworks/foundation/ns_object.rs
+          @@ -28,7 +28,7 @@
+           mod kvc_helpers;
+           use self::kvc_helpers::{
+               box_kvc_getter_result, box_kvc_ivar_value, kvc_setter_argument_encoding,
+          -    send_numeric_kvc_setter, send_nsvalue_kvc_setter,
+          +    send_numeric_kvc_setter, send_nsvalue_kvc_setter, write_kvc_numeric_ivar,
+           };
+           
+           // Хранилище для отмененных таймеров (target, имя селектора в виде строки)
+          @@ -699,15 +699,30 @@
+                   .register_host_selector("accessInstanceVariablesDirectly".to_string(), &mut env.mem);
+               let access_ivars: bool = msg_send(env, (class, access_sel));
+               if access_ivars {
+          -        if let Some(ivar_ptr) = env.objc
+          -            .object_lookup_ivar(&env.mem, this, &format!("_{key_string}"))
+          -            .or_else(|| env.objc.object_lookup_ivar(&env.mem, this, &format!("_is{camel_case_key_string}")))
+          -            .or_else(|| env.objc.object_lookup_ivar(&env.mem, this, &format!("{key_string}")))
+          -            .or_else(|| env.objc.object_lookup_ivar(&env.mem, this, &format!("is{camel_case_key_string}")))
+          +        if let Some((ivar_ptr, encoding)) = env.objc
+          +            .object_lookup_ivar_with_type(&env.mem, this, &format!("_{key_string}"))
+          +            .or_else(|| env.objc.object_lookup_ivar_with_type(&env.mem, this, &format!("_is{camel_case_key_string}")))
+          +            .or_else(|| env.objc.object_lookup_ivar_with_type(&env.mem, this, &format!("{key_string}")))
+          +            .or_else(|| env.objc.object_lookup_ivar_with_type(&env.mem, this, &format!("is{camel_case_key_string}")))
+                   {
+          -            retain(env, value);
+          -            env.mem.write(ivar_ptr.cast(), value);
+          -            return;
+          +            let kind = encoding.iter().copied()
+          +                .find(|c| !matches!(*c, b'r' | b'n' | b'N' | b'o' | b'O' | b'R' | b'V'));
+          +            if let Some(code) = kind {
+          +                if is_number && write_kvc_numeric_ivar(env, ivar_ptr, code, value) {
+          +                    if crate::env_flag_cached!("TOUCHHLE_TRACE_UI_ATTACH") {
+          +                        log!("KVC-DIAG wrote scalar key {:?} as {:?}", key_string, code as char);
+          +                    }
+          +                    return;
+          +                }
+          +            }
+          +            if kind.is_none() || matches!(kind, Some(b'@' | b'#')) {
+          +                // Leave the legacy semantics of object and untyped ivars unchanged.
+          +                retain(env, value);
+          +                env.mem.write(ivar_ptr.cast(), value);
+          +                return;
+          +            }
+          +            log!("KVC-DIAG unsupported direct ivar key {:?} type {:?}; avoiding pointer write",
+          +                key_string, String::from_utf8_lossy(&encoding));
+                   }
+               }
+           
+          --- a/src/frameworks/uikit/ui_view/ui_window.rs
+          +++ b/src/frameworks/uikit/ui_view/ui_window.rs
+          @@ -40,6 +40,17 @@
+               /// is retained while the window holds it, mirroring Apple's documented
+               /// strong-property semantics.
+               pub root_view_controllers: HashMap<id, id>,
+          +    window_levels: HashMap<id, f32>,
+          +}
+          +
+          +// Keep the shared compositor and hit-test order back-to-front.
+          +fn sort_windows_by_level(state: &mut State) {
+          +    let levels = &state.window_levels;
+          +    state.windows.sort_by(|a, b| {
+          +        let a = levels.get(a).copied().unwrap_or(0.0);
+          +        let b = levels.get(b).copied().unwrap_or(0.0);
+          +        a.total_cmp(&b)
+          +    });
+           }
+           
+           /// A fullscreen window must cover the native screen before UIKit rotates its
+          @@ -199,11 +210,18 @@
+               crate::frameworks::uikit::ui_touch::send_event_to_views(env, this, event);
+           }
+           
+          -// UIWindow levels are only relevant when multiple windows overlap. The
+          -// compositor already draws windows in insertion order, so retain the value
+          -// for API compatibility without changing the single-screen ordering.
+          -- (())setWindowLevel:(f32)_level { }
+          -- (f32)windowLevel { 0.0 }
+          +- (())setWindowLevel:(f32)level {
+          +    if !level.is_finite() { return; }
+          +    let state = &mut env.framework_state.uikit.ui_view.ui_window;
+          +    state.window_levels.insert(this, if level == 0.0 { 0.0 } else { level });
+          +    sort_windows_by_level(state);
+          +    if crate::env_flag_cached!("TOUCHHLE_TRACE_UI_ATTACH") {
+          +        log!("UI-DIAG window {:?} level={} order={:?}", this, level, state.windows);
+          +    }
+          +}
+          +- (f32)windowLevel {
+          +    env.framework_state.uikit.ui_view.ui_window.window_levels.get(&this).copied().unwrap_or(0.0)
+          +}
+           
+           // Early UIKit paired this initializer with setContentView:.
+           - (id)initWithContentRect:(CGRect)rect {
+          @@ -217,8 +235,10 @@
+               // a notification.
+               () = msg_super![env; this setHidden:true];
+           
+          -    let list = &mut env.framework_state.uikit.ui_view.ui_window.windows;
+          -    list.push(this);
+          +    let state = &mut env.framework_state.uikit.ui_view.ui_window;
+          +    state.windows.push(this);
+          +    sort_windows_by_level(state);
+          +    let list = &state.windows;
+               log_dbg!(
+                   "New window: {:?}. New list of all windows: {:?}",
+                   this,
+          @@ -259,8 +279,10 @@
+                   () = msg![env; this setFrame:screen_bounds];
+               }
+           
+          -    let list = &mut env.framework_state.uikit.ui_view.ui_window.windows;
+          -    list.push(this);
+          +    let state = &mut env.framework_state.uikit.ui_view.ui_window;
+          +    state.windows.push(this);
+          +    sort_windows_by_level(state);
+          +    let list = &state.windows;
+               log_dbg!(
+                   "New window: {:?}. New list of all windows: {:?}",
+                   this,
+          @@ -288,7 +310,9 @@
+               {
+                   release(env, root_vc);
+               }
+          -    let list = &mut env.framework_state.uikit.ui_view.ui_window.windows;
+          +    let state = &mut env.framework_state.uikit.ui_view.ui_window;
+          +    state.window_levels.remove(&this);
+          +    let list = &mut state.windows;
+               // A window may be deallocated without ever being registered (e.g.
+               // `[[UIWindow alloc] init]`, which skips both designated initializers).
+               // Never panic on guest-driven paths.
+          @@ -359,6 +383,9 @@
+               () = msg![env; center postNotificationName:notif_name object:this userInfo:nil];
+           
+               log_dbg!("[(UIWindow*){:?} setHidden:{:?}]", this, is_hidden);
+          +    if crate::env_flag_cached!("TOUCHHLE_TRACE_UI_ATTACH") {
+          +        log!("UI-DIAG window {:?} hidden={}", this, is_hidden);
+          +    }
+           }
+           
+           // UIKit dispatches these hooks separately from the notifications.
+          @@ -419,6 +446,7 @@
+                   list.push(w);
+               }
+           
+          +    sort_windows_by_level(&mut env.framework_state.uikit.ui_view.ui_window);
+               () = msg![env; this makeKeyWindow];
+               () = msg![env; this setHidden:false];
+           }
+          --- a/src/frameworks/uikit/ui_view.rs
+          +++ b/src/frameworks/uikit/ui_view.rs
+          @@ -1683,6 +1683,13 @@
+           
+           - (())addSubview:(id)view {
+               if view == nil { return; }
+          +    if crate::env_flag_cached!("TOUCHHLE_TRACE_UI_ATTACH") {
+          +        let parent_class = ObjC::read_isa(this, &env.mem);
+          +        let child_class = ObjC::read_isa(view, &env.mem);
+          +        log!("UI-DIAG addSubview {} {:?} -> {} {:?}",
+          +            env.objc.try_get_class_name(child_class).unwrap_or("<unknown>"), view,
+          +            env.objc.try_get_class_name(parent_class).unwrap_or("<unknown>"), this);
+          +    }
+           
+               // Doodle Jump launch cross-promo workaround.
+               //
+          @@ -1881,6 +1888,10 @@
+               let &mut UIViewHostObject { ref mut superview, layer: this_layer, .. } = env.objc.borrow_mut(this);
+               let superview = std::mem::take(superview);
+               if superview == nil { return; }
+          +    if crate::env_flag_cached!("TOUCHHLE_TRACE_UI_ATTACH") {
+          +        let cls = ObjC::read_isa(this, &env.mem);
+          +        log!("UI-DIAG removeFromSuperview {} {:?} from {:?}", env.objc.try_get_class_name(cls).unwrap_or("<unknown>"), this, superview);
+          +    }
+               let _: () = msg![env; this_layer removeFromSuperlayer];
+           
+               let superview_obj = env.objc.borrow_mut::<UIViewHostObject>(superview);
+          --- a/src/frameworks/uikit/ui_nib.rs
+          +++ b/src/frameworks/uikit/ui_nib.rs
+          @@ -504,6 +504,9 @@
+           };
+           
+           fn load_nib_file(env: &mut Environment, ui_nib: id, path: GuestPathBuf) -> Result<id, ()> {
+          +    if crate::env_flag_cached!("TOUCHHLE_TRACE_UI_ATTACH") {
+          +        log!("UI-DIAG loading nib {:?}", path);
+          +    }
+               let path_str = ns_string::from_rust_string(env, path.as_str().to_string());
+               let mut ns_data: id = msg_class![env; NSData dataWithContentsOfFile:path_str];
+           
+          --- a/src/frameworks/opengles/gles_guest.rs
+          +++ b/src/frameworks/opengles/gles_guest.rs
+          @@ -4027,6 +4027,10 @@
+               let fix_filter = env.options.fix_texture_min_filter && level == 0;
+               with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
+                   let bound_texture = current_bound_texture(gles, target);
+          +        if crate::env_flag_cached!("TOUCHHLE_TRACE_TEX") {
+          +            log!("TEX-DIAG glTexImage2D bound={:?} target={:#x} level={} {}x{} internal={:#x} format={:#x} type={:#x} null={}",
+          +                bound_texture, target, level, width, height, internalformat, format, type_, pixels.is_null());
+          +        }
+                   let storage_size = texture_level_bytes(width, height, format, type_);
+                   let pixels = if pixels.is_null() {
+                       std::ptr::null()
+          @@ -4178,6 +4182,10 @@
+                   };
+                   let emulate_pvrtc = crate::gles::util::pvrtc_format_properties(internalformat).is_some()
+                       && !gles.pvrtc_native();
+          +        if crate::env_flag_cached!("TOUCHHLE_TRACE_TEX") {
+          +            log!("TEX-DIAG compressed bound={:?} level={} {}x{} format={:#x} software_pvrtc={}",
+          +                bound_texture, level, width, height, internalformat, emulate_pvrtc);
+          +        }
+                   // PVRTC storage allocated with no data: desktop GL can't honour the
+                   // PVRTC internalformat, so our decode path uploads RGBA instead.
+                   // Mirror that for the allocate-only case by reserving RGBA storage of
+          UI_PATCH_END
+          git -C emulator apply --check ../ui-compat.patch
+          git -C emulator apply ../ui-compat.patch
+          cat > popover-compat.patch <<'POPOVER_PATCH_END'
+          --- a/src/frameworks/uikit/ui_popover_controller.rs
+          +++ b/src/frameworks/uikit/ui_popover_controller.rs
+          @@ -3,9 +3,12 @@
+            * License, v. 2.0. If a copy of the MPL was not distributed with this
+            * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+            */
+          -//! `UIPopoverController` (iPad only — stub implementation).
+          -
+          -use crate::frameworks::core_graphics::{CGRect, CGSize};
+          +//! Legacy iPad popover presentation using the existing UIKit view hierarchy.
+          +
+          +use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
+          +use crate::frameworks::uikit::ui_view::ui_control::UIControlEventTouchUpInside;
+          +use crate::Environment;
+          +use crate::window::DeviceOrientation;
+           use crate::frameworks::foundation::NSUInteger;
+           use crate::objc::{
+               id, msg, msg_class, nil, objc_classes, release, retain, ClassExports, HostObject, NSZonePtr,
+          @@ -39,8 +42,261 @@
+               background_color: id,
+               /// Arrow direction actually used (set after presentation).
+               popover_arrow_direction: UIPopoverArrowDirection,
+          +    /// Retained while presented; the child pointers are owned by this hierarchy.
+          +    overlay: id,
+          +    panel: id,
+          +    backdrop: id,
+          +    presented_view: id,
+          +    anchor_in_window: Option<CGRect>,
+          +    permitted_directions: UIPopoverArrowDirection,
+          +    laying_out: bool,
+           }
+           impl HostObject for UIPopoverControllerHostObject {}
+          +
+          +// All geometry operates on logical UIKit points, not drawable pixels.
+          +fn popover_frame(
+          +    canvas: CGRect,
+          +    requested: CGSize,
+          +    anchor: Option<CGRect>,
+          +    directions: UIPopoverArrowDirection,
+          +) -> (CGRect, UIPopoverArrowDirection) {
+          +    let margin = 12.0f32;
+          +    let gap = 10.0f32;
+          +    let cw = canvas.size.width;
+          +    let ch = canvas.size.height;
+          +    let mx = margin.min(cw * 0.1);
+          +    let my = margin.min(ch * 0.1);
+          +    let w = if requested.width.is_finite() && requested.width > 0.0 { requested.width } else { 320.0 };
+          +    let h = if requested.height.is_finite() && requested.height > 0.0 { requested.height } else { 480.0 };
+          +    let w = w.min((cw - 2.0 * mx).max(1.0));
+          +    let h = h.min((ch - 2.0 * my).max(1.0));
+          +    let min_x = canvas.origin.x + mx;
+          +    let min_y = canvas.origin.y + my;
+          +    let max_x = (canvas.origin.x + cw - mx - w).max(min_x);
+          +    let max_y = (canvas.origin.y + ch - my - h).max(min_y);
+          +    let mut x = canvas.origin.x + (cw - w) * 0.5;
+          +    let mut y = canvas.origin.y + (ch - h) * 0.5;
+          +    let mut direction = UIPopoverArrowDirectionUnknown;
+          +    if let Some(a) = anchor.filter(|a| {
+          +        a.origin.x.is_finite() && a.origin.y.is_finite()
+          +            && a.size.width.is_finite() && a.size.height.is_finite()
+          +            && a.size.width >= 0.0 && a.size.height >= 0.0
+          +            && a.origin.x + a.size.width >= canvas.origin.x
+          +            && a.origin.y + a.size.height >= canvas.origin.y
+          +            && a.origin.x <= canvas.origin.x + cw
+          +            && a.origin.y <= canvas.origin.y + ch
+          +    }) {
+          +        let ax = a.origin.x;
+          +        let ay = a.origin.y;
+          +        let aw = a.size.width;
+          +        let ah = a.size.height;
+          +        // An up arrow means the panel is below the anchor, and so on.
+          +        let candidates = [
+          +            (UIPopoverArrowDirectionUp, ax + (aw - w) * 0.5, ay + ah + gap),
+          +            (UIPopoverArrowDirectionDown, ax + (aw - w) * 0.5, ay - gap - h),
+          +            (UIPopoverArrowDirectionLeft, ax + aw + gap, ay + (ah - h) * 0.5),
+          +            (UIPopoverArrowDirectionRight, ax - gap - w, ay + (ah - h) * 0.5),
+          +        ];
+          +        for (dir, px, py) in candidates {
+          +            if directions & dir == 0 { continue; }
+          +            let fits = if dir == UIPopoverArrowDirectionUp || dir == UIPopoverArrowDirectionDown {
+          +                py >= min_y && py <= max_y
+          +            } else {
+          +                px >= min_x && px <= max_x
+          +            };
+          +            if fits {
+          +                x = px;
+          +                y = py;
+          +                direction = dir;
+          +                break;
+          +            }
+          +        }
+          +    }
+          +    (CGRect {
+          +        origin: CGPoint { x: x.clamp(min_x, max_x), y: y.clamp(min_y, max_y) },
+          +        size: CGSize { width: w, height: h },
+          +    }, direction)
+          +}
+          +
+          +fn layout_popover(env: &mut Environment, this: id) {
+          +    let (overlay, panel, view, anchor, size, directions) = {
+          +        let h = env.objc.borrow::<UIPopoverControllerHostObject>(this);
+          +        (h.overlay, h.panel, h.presented_view, h.anchor_in_window, h.popover_content_size, h.permitted_directions)
+          +    };
+          +    if overlay == nil || panel == nil || view == nil
+          +        || env.objc.borrow::<UIPopoverControllerHostObject>(this).laying_out { return; }
+          +    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).laying_out = true;
+          +    retain(env, this);
+          +    retain(env, overlay);
+          +    retain(env, panel);
+          +    retain(env, view);
+          +    let window: id = msg![env; overlay window];
+          +    let canvas: CGRect = msg![env; overlay bounds];
+          +    let anchor = if window == nil { None } else {
+          +        anchor.map(|rect| -> CGRect { msg![env; overlay convertRect:rect fromView:window] })
+          +    };
+          +    let (frame, arrow) = popover_frame(canvas, size, anchor, directions);
+          +    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).popover_arrow_direction = arrow;
+          +    () = msg![env; panel setFrame:frame];
+          +    if env.objc.borrow::<UIPopoverControllerHostObject>(this).overlay == overlay {
+          +        let panel_bounds: CGRect = msg![env; panel bounds];
+          +        () = msg![env; view setFrame:panel_bounds];
+          +        () = msg![env; view setNeedsLayout];
+          +        () = msg![env; view layoutIfNeeded];
+          +    }
+          +    if env.objc.borrow::<UIPopoverControllerHostObject>(this).overlay == overlay {
+          +        env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).laying_out = false;
+          +    }
+          +    log!("POPOVER-DIAG layout controller={:?} overlay={:?} frame={:?} arrow={:#x}", this, overlay, frame, arrow);
+          +    release(env, view);
+          +    release(env, panel);
+          +    release(env, overlay);
+          +    release(env, this);
+          +}
+          +
+          +// Take the hierarchy before invoking guest code, so a delegate can present
+          +// another popover from a dismissal callback without destroying the new one.
+          +fn detach_popover(env: &mut Environment, this: id, animated: bool, appearance: bool) {
+          +    let (overlay, panel, backdrop, view, vc, was_visible) = {
+          +        let h = env.objc.borrow_mut::<UIPopoverControllerHostObject>(this);
+          +        let result = (h.overlay, h.panel, h.backdrop, h.presented_view, h.content_view_controller, h.popover_visible);
+          +        h.laying_out = false;
+          +        h.overlay = nil;
+          +        h.panel = nil;
+          +        h.backdrop = nil;
+          +        h.presented_view = nil;
+          +        h.popover_visible = false;
+          +        h.popover_arrow_direction = UIPopoverArrowDirectionUnknown;
+          +        result
+          +    };
+          +    if overlay == nil { return; }
+          +    if backdrop != nil {
+          +        let sel = env.objc.lookup_selector_or_register("_touchHLE_popoverOutsideTap:", &mut env.mem);
+          +        () = msg![env; backdrop removeTarget:this action:sel forControlEvents:UIControlEventTouchUpInside];
+          +    }
+          +    retain(env, vc);
+          +    if appearance && was_visible { () = msg![env; vc viewWillDisappear:animated]; }
+          +    if view != nil {
+          +        let parent: id = msg![env; view superview];
+          +        if parent == panel { () = msg![env; view removeFromSuperview]; }
+          +    }
+          +    () = msg![env; overlay removeFromSuperview];
+          +    if appearance && was_visible { () = msg![env; vc viewDidDisappear:animated]; }
+          +    release(env, overlay);
+          +    release(env, vc);
+          +    log!("POPOVER-DIAG detached {:?}", this);
+          +}
+          +
+          +fn show_popover(
+          +    env: &mut Environment,
+          +    this: id,
+          +    window: id,
+          +    anchor: Option<CGRect>,
+          +    directions: UIPopoverArrowDirection,
+          +    animated: bool,
+          +) {
+          +    if window == nil {
+          +        log!("POPOVER-DIAG no visible UIWindow for {:?}", this);
+          +        return;
+          +    }
+          +    retain(env, this);
+          +    retain(env, window);
+          +    let current = env.objc.borrow::<UIPopoverControllerHostObject>(this).overlay;
+          +    if current != nil {
+          +        let existing_window: id = msg![env; current window];
+          +        if existing_window == window {
+          +            let h = env.objc.borrow_mut::<UIPopoverControllerHostObject>(this);
+          +            h.anchor_in_window = anchor;
+          +            h.permitted_directions = directions;
+          +            layout_popover(env, this);
+          +            release(env, window);
+          +            release(env, this);
+          +            return;
+          +        }
+          +        detach_popover(env, this, animated, true);
+          +    }
+          +    let vc = env.objc.borrow::<UIPopoverControllerHostObject>(this).content_view_controller;
+          +    retain(env, vc);
+          +    let view: id = if vc == nil { nil } else { msg![env; vc view] };
+          +    if view == nil {
+          +        log!("POPOVER-DIAG content has no view {:?}", vc);
+          +        release(env, vc);
+          +        release(env, window);
+          +        release(env, this);
+          +        return;
+          +    }
+          +    retain(env, view);
+          +    let window_bounds: CGRect = msg![env; window bounds];
+          +    // Legacy UIKit stores window coordinates in portrait even in landscape.
+          +    // The full-window wrapper is oriented independently of the GL view.
+          +    let mut pose = env.window().current_rotation();
+          +    if env.options.interface_oriented_screen
+          +        || env.options.landscape_uiscreen_bounds
+          +        || (pose.is_landscape() && window_bounds.size.width >= window_bounds.size.height)
+          +    {
+          +        pose = DeviceOrientation::Portrait;
+          +    }
+          +    let (bounds, center, transform) = super::ui_orientation::oriented_view_geometry(window_bounds, pose);
+          +    let overlay: id = msg_class![env; UIView alloc];
+          +    let overlay: id = msg![env; overlay initWithFrame:window_bounds];
+          +    () = msg![env; overlay setOpaque:false];
+          +    () = msg![env; overlay setTransform:transform];
+          +    () = msg![env; overlay setCenter:center];
+          +    () = msg![env; overlay setBounds:bounds];
+          +
+          +    let backdrop: id = msg_class![env; UIControl alloc];
+          +    let backdrop: id = msg![env; backdrop initWithFrame:bounds];
+          +    let shade: id = msg_class![env; UIColor colorWithWhite:0.0f32 alpha:0.24f32];
+          +    () = msg![env; backdrop setOpaque:false];
+          +    () = msg![env; backdrop setBackgroundColor:shade];
+          +    let tap = env.objc.lookup_selector_or_register("_touchHLE_popoverOutsideTap:", &mut env.mem);
+          +    () = msg![env; backdrop addTarget:this action:tap forControlEvents:UIControlEventTouchUpInside];
+          +    () = msg![env; overlay addSubview:backdrop];
+          +    release(env, backdrop);
+          +
+          +    let panel: id = msg_class![env; UIView alloc];
+          +    let panel: id = msg![env; panel initWithFrame:bounds];
+          +    let color = env.objc.borrow::<UIPopoverControllerHostObject>(this).background_color;
+          +    let color: id = if color == nil { msg_class![env; UIColor whiteColor] } else { color };
+          +    () = msg![env; panel setBackgroundColor:color];
+          +    () = msg![env; panel setClipsToBounds:true];
+          +    () = msg![env; view setHidden:false];
+          +    () = msg![env; panel addSubview:view];
+          +    () = msg![env; overlay addSubview:panel];
+          +    release(env, panel);
+          +
+          +    // Keep an extra local reference across all guest callbacks.
+          +    retain(env, overlay);
+          +    {
+          +        let h = env.objc.borrow_mut::<UIPopoverControllerHostObject>(this);
+          +        h.overlay = overlay;
+          +        h.panel = panel;
+          +        h.backdrop = backdrop;
+          +        h.presented_view = view;
+          +        h.anchor_in_window = anchor;
+          +        h.permitted_directions = directions;
+          +        h.popover_visible = true;
+          +    }
+          +    () = msg![env; vc viewWillAppear:animated];
+          +    if env.objc.borrow::<UIPopoverControllerHostObject>(this).overlay == overlay {
+          +        () = msg![env; window addSubview:overlay];
+          +        layout_popover(env, this);
+          +        if env.objc.borrow::<UIPopoverControllerHostObject>(this).overlay == overlay {
+          +            () = msg![env; vc viewDidAppear:animated];
+          +            log!("POPOVER-DIAG attached {:?} content={:?} window={:?} pose={:?}", this, vc, window, pose);
+          +        }
+          +    }
+          +    release(env, overlay);
+          +    release(env, view);
+          +    release(env, vc);
+          +    release(env, window);
+          +    release(env, this);
+          +}
+          +
+          +fn presentation_window(env: &mut Environment, source: id) -> id {
+          +    let window: id = if source == nil { nil } else { msg![env; source window] };
+          +    if window != nil { window } else { super::ui_view::ui_window::key_or_visible_window(env) }
+          +}
+           
+           pub const CLASSES: ClassExports = objc_classes! {
+           
+          @@ -61,6 +317,7 @@
+                   passthrough_views: nil,
+                   background_color: nil,
+                   popover_arrow_direction: UIPopoverArrowDirectionUnknown,
+          +        ..Default::default()
+               });
+               env.objc.alloc_object(this, host_object, &mut env.mem)
+           }
+          @@ -94,7 +351,7 @@
+           
+               // Use the VC's preferredContentSize as the initial popover size if set.
+               if view_controller != nil {
+          -        let preferred: CGSize = msg![env; view_controller preferredContentSize];
+          +        let preferred: CGSize = msg![env; view_controller contentSizeForViewInPopover];
+                   if preferred.width > 0.0 && preferred.height > 0.0 {
+                       env.objc.borrow_mut::<UIPopoverControllerHostObject>(this)
+                           .popover_content_size = preferred;
+          @@ -108,6 +365,7 @@
+           // =========================================================================
+           
+           - (())dealloc {
+          +    detach_popover(env, this, false, false);
+               let host = env.objc.borrow::<UIPopoverControllerHostObject>(this);
+               let (vc, delegate, passthrough, bg) = (
+                   host.content_view_controller,
+          @@ -134,13 +392,24 @@
+               let _: () = msg![env; this setContentViewController:view_controller animated:false];
+           }
+           
+          -- (())setContentViewController:(id)view_controller animated:(bool)_animated {
+          -    let old = env.objc.borrow::<UIPopoverControllerHostObject>(this)
+          -        .content_view_controller;
+          -    release(env, old);
+          +- (())setContentViewController:(id)view_controller animated:(bool)animated {
+          +    let (old, overlay, anchor, directions) = {
+          +        let h = env.objc.borrow::<UIPopoverControllerHostObject>(this);
+          +        (h.content_view_controller, h.overlay, h.anchor_in_window, h.permitted_directions)
+          +    };
+          +    if old == view_controller { return; }
+          +    retain(env, this);
+               retain(env, view_controller);
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this)
+          -        .content_view_controller = view_controller;
+          +    let window: id = if overlay == nil { nil } else { msg![env; overlay window] };
+          +    retain(env, window);
+          +    if overlay != nil { detach_popover(env, this, animated, true); }
+          +    let previous = std::mem::replace(&mut env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).content_view_controller, view_controller);
+          +    release(env, previous);
+          +    if window != nil && view_controller != nil {
+          +        show_popover(env, this, window, anchor, directions, animated);
+          +    }
+          +    release(env, window);
+          +    release(env, this);
+           }
+           
+           // =========================================================================
+          @@ -156,8 +425,10 @@
+           }
+           
+           - (())setPopoverContentSize:(CGSize)size animated:(bool)_animated {
+          +    if env.objc.borrow::<UIPopoverControllerHostObject>(this).popover_content_size == size { return; }
+               env.objc.borrow_mut::<UIPopoverControllerHostObject>(this)
+                   .popover_content_size = size;
+          +    layout_popover(env, this);
+           }
+           
+           // =========================================================================
+          @@ -169,10 +440,9 @@
+           }
+           
+           - (())setDelegate:(id)delegate {
+          -    let old = env.objc.borrow::<UIPopoverControllerHostObject>(this).delegate;
+          +    retain(env, delegate);
+          +    let old = std::mem::replace(&mut env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).delegate, delegate);
+               release(env, old);
+          -    retain(env, delegate);
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).delegate = delegate;
+           }
+           
+           // =========================================================================
+          @@ -184,10 +454,9 @@
+           }
+           
+           - (())setPassthroughViews:(id)views { // NSArray*
+          -    let old = env.objc.borrow::<UIPopoverControllerHostObject>(this).passthrough_views;
+          +    retain(env, views);
+          +    let old = std::mem::replace(&mut env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).passthrough_views, views);
+               release(env, old);
+          -    retain(env, views);
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).passthrough_views = views;
+           }
+           
+           // =========================================================================
+          @@ -199,10 +468,14 @@
+           }
+           
+           - (())setBackgroundColor:(id)color { // UIColor*
+          -    let old = env.objc.borrow::<UIPopoverControllerHostObject>(this).background_color;
+          +    retain(env, color);
+          +    let old = std::mem::replace(&mut env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).background_color, color);
+               release(env, old);
+          -    retain(env, color);
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).background_color = color;
+          +    let panel = env.objc.borrow::<UIPopoverControllerHostObject>(this).panel;
+          +    if panel != nil {
+          +        let bg: id = if color == nil { msg_class![env; UIColor whiteColor] } else { color };
+          +        () = msg![env; panel setBackgroundColor:bg];
+          +    }
+           }
+           
+           // =========================================================================
+          @@ -219,62 +492,68 @@
+           
+           // =========================================================================
+           // MARK: - Presentation
+          -// touchHLE has no popover UI.
+          -// We immediately fire the delegate's
+          -// popoverControllerDidDismissPopover: so the app can clean up, matching
+          -// the pattern used for other picker/sheet controllers.
+           // =========================================================================
+           
+           - (())presentPopoverFromRect:(CGRect)rect
+          -                      inView:(id)_view
+          +                      inView:(id)view
+               permittedArrowDirections:(UIPopoverArrowDirection)arrow_directions
+          -                    animated:(bool)_animated {
+          -    log_dbg!(
+          -        "UIPopoverController presentPopoverFromRect:{:?} arrowDirections:{:#x} — dismissing immediately",
+          -        rect, arrow_directions
+          -    );
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).popover_visible = true;
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this)
+          -        .popover_arrow_direction = UIPopoverArrowDirectionUnknown;
+          -
+          -    let _: () = msg![env; this dismissPopoverAnimated:false];
+          -}
+          -
+          -- (())presentPopoverFromBarButtonItem:(id)_item
+          +                    animated:(bool)animated {
+          +    let window = presentation_window(env, view);
+          +    let anchor = if view == nil || window == nil { None } else {
+          +        let source_window: id = msg![env; view window];
+          +        if source_window != window { None } else {
+          +            let converted: CGRect = msg![env; view convertRect:rect toView:window];
+          +            Some(converted)
+          +        }
+          +    };
+          +    log!("POPOVER-DIAG presentFromRect {:?} rect={:?} window={:?}", this, rect, window);
+          +    show_popover(env, this, window, anchor, arrow_directions, animated);
+          +}
+          +
+          +- (())presentPopoverFromBarButtonItem:(id)item
+                        permittedArrowDirections:(UIPopoverArrowDirection)arrow_directions
+          -                             animated:(bool)_animated {
+          -    log_dbg!(
+          -        "UIPopoverController presentPopoverFromBarButtonItem: arrowDirections:{:#x} — dismissing immediately",
+          -        arrow_directions
+          -    );
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).popover_visible = true;
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this)
+          -        .popover_arrow_direction = UIPopoverArrowDirectionUnknown;
+          -
+          -    let _: () = msg![env; this dismissPopoverAnimated:false];
+          -}
+          -
+          -// =========================================================================
+          -// MARK: - Dismissal
+          -// =========================================================================
+          -
+          -- (())dismissPopoverAnimated:(bool)_animated {
+          -    if !env.objc.borrow::<UIPopoverControllerHostObject>(this).popover_visible {
+          -        return;
+          -    }
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).popover_visible = false;
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this)
+          -        .popover_arrow_direction = UIPopoverArrowDirectionUnknown;
+          -
+          +                             animated:(bool)animated {
+          +    let source: id = if item == nil { nil } else { msg![env; item customView] };
+          +    let window = presentation_window(env, source);
+          +    let anchor = if window == nil || source == nil { None } else {
+          +        let rect: CGRect = msg![env; source bounds];
+          +        let converted: CGRect = msg![env; source convertRect:rect toView:window];
+          +        Some(converted)
+          +    };
+          +    log!("POPOVER-DIAG presentFromBarButtonItem {:?} window={:?}", this, window);
+          +    show_popover(env, this, window, anchor, arrow_directions, animated);
+          +}
+          +
+          +// Programmatic dismissal does not notify the user-dismissal delegate.
+          +- (())dismissPopoverAnimated:(bool)animated {
+          +    retain(env, this);
+          +    detach_popover(env, this, animated, true);
+          +    release(env, this);
+          +}
+          +
+          +// Only a tap outside the content is a user dismissal. Honor the delegate's
+          +// veto and notification, and protect the controller through reentrant calls.
+          +- (())_touchHLE_popoverOutsideTap:(id)_sender {
+          +    let original_overlay = env.objc.borrow::<UIPopoverControllerHostObject>(this).overlay;
+          +    if original_overlay == nil { return; }
+          +    retain(env, this);
+               let delegate = env.objc.borrow::<UIPopoverControllerHostObject>(this).delegate;
+          -    if delegate != nil {
+          -        let sel = env.objc
+          -            .lookup_selector_or_register("popoverControllerDidDismissPopover:", &mut env.mem);
+          +    retain(env, delegate);
+          +    let can_dismiss = if delegate == nil { true } else {
+          +        let sel = env.objc.lookup_selector_or_register("popoverControllerShouldDismissPopover:", &mut env.mem);
+                   let responds: bool = msg![env; delegate respondsToSelector:sel];
+          -        if responds {
+          -            let _: () = msg![env; delegate popoverControllerDidDismissPopover:this];
+          +        if responds { msg![env; delegate popoverControllerShouldDismissPopover:this] } else { true }
+          +    };
+          +    if can_dismiss && env.objc.borrow::<UIPopoverControllerHostObject>(this).overlay == original_overlay {
+          +        detach_popover(env, this, true, true);
+          +        if delegate != nil {
+          +            let sel = env.objc.lookup_selector_or_register("popoverControllerDidDismissPopover:", &mut env.mem);
+          +            let responds: bool = msg![env; delegate respondsToSelector:sel];
+          +            if responds { () = msg![env; delegate popoverControllerDidDismissPopover:this]; }
+                   }
+               }
+          +    release(env, delegate);
+          +    release(env, this);
+           }
+           
+           // =========================================================================
+          @@ -302,3 +581,28 @@
+           @end
+           
+           };
+          +
+          +#[cfg(test)]
+          +mod tests {
+          +    use super::*;
+          +    fn rect(x: f32, y: f32, w: f32, h: f32) -> CGRect {
+          +        CGRect { origin: CGPoint { x, y }, size: CGSize { width: w, height: h } }
+          +    }
+          +    #[test]
+          +    fn oversized_popover_stays_inside_canvas() {
+          +        let (frame, _) = popover_frame(rect(0.0, 0.0, 1024.0, 768.0),
+          +            CGSize { width: 1400.0, height: 900.0 }, None, UIPopoverArrowDirectionAny);
+          +        assert!(frame.origin.x >= 0.0 && frame.origin.y >= 0.0);
+          +        assert!(frame.origin.x + frame.size.width <= 1024.0);
+          +        assert!(frame.origin.y + frame.size.height <= 768.0);
+          +    }
+          +    #[test]
+          +    fn uses_permitted_direction_when_it_fits() {
+          +        let (frame, direction) = popover_frame(rect(0.0, 0.0, 1024.0, 768.0),
+          +            CGSize { width: 320.0, height: 416.0 },
+          +            Some(rect(900.0, 40.0, 20.0, 20.0)), UIPopoverArrowDirectionUp);
+          +        assert_eq!(direction, UIPopoverArrowDirectionUp);
+          +        assert!(frame.origin.y >= 60.0);
+          +        assert!(frame.origin.x + frame.size.width <= 1024.0);
+          +    }
+          +}
+          --- a/src/frameworks/uikit/ui_view_controller.rs
+          +++ b/src/frameworks/uikit/ui_view_controller.rs
+          @@ -85,6 +85,7 @@
+               editing: bool,
+               wants_full_screen_layout: bool,
+               is_being_presented: bool,
+          +    preferred_content_size: CGSize,
+               /// When non-empty, the path (relative to the bundle resource path)
+               /// at which the storyboardc directory lives. Storyboard-instantiated
+               /// view controllers store the path so `-loadView` knows to load the
+          @@ -1006,13 +1007,11 @@
+           // =========================================================================
+           
+           - (CGSize)preferredContentSize {
+          -    // Return zero — the caller (UIPopoverController) uses a default size when
+          -    // this is zero.
+          -    CGSize { width: 0.0, height: 0.0 }
+          -}
+          -
+          -- (())setPreferredContentSize:(CGSize)_size {
+          -    // Stub — we don't render popovers, so we just swallow the value.
+          +    env.objc.borrow::<UIViewControllerHostObject>(this).preferred_content_size
+          +}
+          +
+          +- (())setPreferredContentSize:(CGSize)size {
+          +    env.objc.borrow_mut::<UIViewControllerHostObject>(this).preferred_content_size = size;
+           }
+           
+           // Deprecated predecessor (iOS 3.2–7.0)
+          POPOVER_PATCH_END
+          git -C emulator apply --check ../popover-compat.patch
+          git -C emulator apply ../popover-compat.patch
           git -C emulator diff --check
           git -C emulator diff --stat
           git -C emulator submodule sync --recursive
-          for attempt in 1 2 3; do
-            if git -C emulator submodule update --init --recursive; then break; fi
-            if [ "$attempt" -eq 3 ]; then exit 1; fi
-            sleep $((attempt * 15))
+          for try in 1 2 3; do
+            git -C emulator submodule update --init --recursive && break
+            if [ "$try" = 3 ]; then exit 1; fi
+            sleep $((try * 10))
           done
 
-      - name: Apply native UIKit frame-output patch
+      - name: Apply native frame delivery and keyboard
         shell: bash
         run: |
           set -euo pipefail
@@ -1065,6 +2007,383 @@ jobs:
           git -C emulator diff --check
           git -C emulator diff --stat
 
+      - name: Apply native alert and display improvements
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > ios-polish.patch <<'POLISH_PATCH_END'
+          diff --git a/platform/ios/Config/Build.xcconfig b/platform/ios/Config/Build.xcconfig
+          index 3c00a5b..1ac32f4 100644
+          --- a/platform/ios/Config/Build.xcconfig
+          +++ b/platform/ios/Config/Build.xcconfig
+          @@ -9,6 +9,7 @@ SDKROOT = iphoneos
+           ARCHS = arm64
+           ARCHS[sdk=iphonesimulator*] = $(NATIVE_ARCH_ACTUAL)
+           CLANG_ENABLE_MODULES = YES
+          +CLANG_ENABLE_OBJC_ARC = YES
+           CLANG_C_LANGUAGE_STANDARD = gnu17
+           SWIFT_VERSION = 5.0
+           SWIFT_OBJC_BRIDGING_HEADER = Sources/TouchHLEHost-Bridging-Header.h
+          diff --git a/platform/ios/Sources/EmulatorCore.swift b/platform/ios/Sources/EmulatorCore.swift
+          index fab6f40..4c242c1 100644
+          --- a/platform/ios/Sources/EmulatorCore.swift
+          +++ b/platform/ios/Sources/EmulatorCore.swift
+          @@ -109,10 +109,11 @@ final class EmulatorCore {
+                   setenv("TOUCHHLE_DEFAULT_OPTIONS_FILE", core.kind.defaultOptionsFileName, 1)
+                   let dpiKey = "SDL_VIDEO_HIGHDPI_DISABLED"
+                   let previousDPI = getenv(dpiKey).map { String(cString: $0) }
+          -        let lowResolution = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
+          +        let lowResolutionMarker = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
+                       .first.map { FileManager.default.fileExists(
+                           atPath: $0.appendingPathComponent("HyperHLE_low_resolution").path
+                       ) } ?? false
+          +        let lowResolution = lowResolutionMarker || UserDefaults.standard.bool(forKey: "nativeLowResolution")
+                   if nativeOutput {
+                       if lowResolution {
+                           setenv(dpiKey, "1", 1)
+          diff --git a/platform/ios/Sources/NativeHost.swift b/platform/ios/Sources/NativeHost.swift
+          index 24fee88..b39d61e 100644
+          --- a/platform/ios/Sources/NativeHost.swift
+          +++ b/platform/ios/Sources/NativeHost.swift
+          @@ -364,10 +364,11 @@ private final class GameLibrary: ObservableObject {
+                       )
+                       // Allow returning to SDL without rebuilding: create this marker
+                       // in Documents before starting the game.
+          -            let useSDL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
+          +            let useSDLMarker = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
+                           .first.map { FileManager.default.fileExists(
+                               atPath: $0.appendingPathComponent("HyperHLE_use_sdl").path
+                           ) } ?? false
+          +            let useSDL = useSDLMarker || UserDefaults.standard.bool(forKey: "useSDLOutput")
+                       let nativeOutput = core.setFrameSink != nil && !useSDL
+                       TouchHLENativeHost.hideHostWindow()
+                       TouchHLENativeHost.prepareGameControls(
+          @@ -1270,6 +1271,8 @@ private struct SettingsView: View {
+               @AppStorage("analogTilt") private var analogTilt = true
+               @AppStorage("defaultCore") private var defaultCoreRaw = ""
+               @AppStorage("showLockScreen") private var showLockScreen = true
+          +    @AppStorage("nativeLowResolution") private var nativeLowResolution = false
+          +    @AppStorage("useSDLOutput") private var useSDLOutput = false
+           
+               private var defaultCore: CoreKind {
+                   CoreSelection.kind(forStoredDefault: defaultCoreRaw)
+          @@ -1302,6 +1305,11 @@ private struct SettingsView: View {
+                                                     ("Landscape Left", OrientationSetting.landscapeLeft),
+                                                     ("Landscape Right", OrientationSetting.landscapeRight)])
+                                   }
+          +                        ClassicGroup(title: "Native Output", footer: "Changes take effect on the next game launch. Low resolution reduces readback cost; SDL output is a diagnostic fallback.") {
+          +                            Toggle("Low Resolution", isOn: $nativeLowResolution)
+          +                            Divider()
+          +                            Toggle("Use SDL Output", isOn: $useSDLOutput)
+          +                        }
+                                   ClassicGroup(title: "Permissions", footer: "Some games need network access. Leave this off unless a game requires it.") {
+                                       Toggle("Network Access", isOn: $networkAccess)
+                                   }
+          diff --git a/platform/ios/Sources/main.m b/platform/ios/Sources/main.m
+          index d349160..995d6ee 100644
+          --- a/platform/ios/Sources/main.m
+          +++ b/platform/ios/Sources/main.m
+          @@ -20,7 +20,7 @@
+           
+           // The Swift controller owns this view for the duration of a game session.
+           // Clear the reference before tearing the window down.
+          -static UIView *native_frame_view;
+          +static __weak UIView *native_frame_view;
+           static unsigned long native_frame_count;
+           static CGColorSpaceRef native_rgb_space;
+           static void native_close_text_window(void);
+          @@ -366,7 +366,7 @@ static void redirect_diagnostics(void) {
+               setvbuf(diagnostic_log, NULL, _IONBF, 0);
+               dup2(fileno(diagnostic_log), STDOUT_FILENO);
+               dup2(fileno(diagnostic_log), STDERR_FILENO);
+          -    fprintf(stderr, "touchHLE iOS port diagnostics started\n");
+          +    fprintf(stderr, "HyperHLE iOS compatibility sync v2: diagnostics started\n");
+           }
+           
+           static void start_native_host(void) {
+          diff --git a/src/frameworks/core_animation/composition.rs b/src/frameworks/core_animation/composition.rs
+          index 7421a4b..6b5425b 100644
+          --- a/src/frameworks/core_animation/composition.rs
+          +++ b/src/frameworks/core_animation/composition.rs
+          @@ -334,6 +334,49 @@ unsafe fn dump_composite_diag(
+               let _ = gles.GetError();
+           }
+           
+          +// Keep native frame delivery on the compositor's 60 Hz cadence. If the
+          +// producer is late, schedule one new interval rather than replaying frames.
+          +#[cfg(any(target_os = "ios", test))]
+          +fn native_frame_deadline(previous: Option<Instant>, now: Instant) -> Option<Instant> {
+          +    let interval = Duration::from_nanos(1_000_000_000 / 60);
+          +    let tolerance = Duration::from_millis(1);
+          +    if previous.is_some_and(|next| now + tolerance < next) {
+          +        return None;
+          +    }
+          +    Some(match previous {
+          +        Some(next) if next + interval > now => next + interval,
+          +        _ => now + interval,
+          +    })
+          +}
+          +
+          +#[cfg(test)]
+          +mod native_frame_pacing_tests {
+          +    use super::*;
+          +
+          +    #[test]
+          +    fn one_frame_per_sixty_hz_tick() {
+          +        let start = Instant::now();
+          +        let step = Duration::from_nanos(1_000_000_000 / 60);
+          +        let mut next = None;
+          +        for i in 0..60 {
+          +            let now = start + step * i;
+          +            next = native_frame_deadline(next, now);
+          +            assert_eq!(next, Some(now + step));
+          +            assert_eq!(native_frame_deadline(next, now), None);
+          +        }
+          +    }
+          +
+          +    #[test]
+          +    fn late_frame_resumes_without_catchup() {
+          +        let start = Instant::now();
+          +        let next = native_frame_deadline(None, start);
+          +        let late = start + Duration::from_millis(125);
+          +        let resumed = native_frame_deadline(next, late);
+          +        assert!(resumed.unwrap() > late);
+          +        assert_eq!(native_frame_deadline(resumed, late), None);
+          +    }
+          +}
+          +
+           /// Copy the final, already rotated window image to the UIKit host. This
+           /// intentionally does not depend on SDL's drawable being visible on screen.
+           /// The callback copies the bytes before returning; the storage is reused.
+          @@ -347,17 +390,10 @@ unsafe fn submit_native_frame(
+           ) {
+               let Some(sink) = crate::host_frame_sink() else { return };
+               let now = Instant::now();
+          -    // The compositor already targets 60 Hz. Keep a second guard only for
+          -    // forced presents, with 1 ms tolerance for timer jitter. No catch-up burst.
+          -    let interval = Duration::from_nanos(1_000_000_000 / 60);
+          -    let tolerance = Duration::from_millis(1);
+          -    if state.native_frame_next.is_some_and(|next| now + tolerance < next) {
+          +    let Some(next) = native_frame_deadline(state.native_frame_next, now) else {
+                   return;
+          -    }
+          -    state.native_frame_next = Some(match state.native_frame_next {
+          -        Some(next) if next + interval > now => next + interval,
+          -        _ => now + interval,
+          -    });
+          +    };
+          +    state.native_frame_next = Some(next);
+               let (x, y, width, height) = viewport;
+               let (dw, dh) = drawable;
+               if width == 0 || height == 0 || dw == 0 || dh == 0
+          diff --git a/src/frameworks/uikit/ui_view/ui_alert_view.rs b/src/frameworks/uikit/ui_view/ui_alert_view.rs
+          index b9d365c..92b9988 100644
+          --- a/src/frameworks/uikit/ui_view/ui_alert_view.rs
+          +++ b/src/frameworks/uikit/ui_view/ui_alert_view.rs
+          @@ -3,7 +3,7 @@
+            * License, v. 2.0. If a copy of the MPL was not distributed with this
+            * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+            */
+          -//! `UIAlertView` — shows an SDL2 message box dialog.
+          +//! `UIAlertView` — shows guest alert panels or SDL2 message boxes.
+           
+           use crate::frameworks::core_graphics::cg_affine_transform::{
+               CGAffineTransform, CGAffineTransformIdentity,
+          @@ -70,12 +70,13 @@ pub struct State {
+           /// Unlike the message box, this does not block the guest: real
+           /// `-[UIAlertView show]` returns immediately, and the guest has to keep running
+           /// for the typed characters to reach it.
+          -fn show_text_alert(env: &mut crate::Environment, alert: id) -> bool {
+          +fn show_alert_panel(env: &mut crate::Environment, alert: id, allow_plain: bool) -> bool {
+               let (text_field, title, message, hidden, alpha) = {
+                   let host = env.objc.borrow::<UIAlertViewHostObject>(alert);
+                   (host.text_field, host.title, host.message, host.hidden, host.alpha)
+               };
+          -    if text_field == nil {
+          +    let has_text = text_field != nil;
+          +    if !has_text && !allow_plain {
+                   return false;
+               }
+           
+          @@ -102,7 +103,7 @@ fn show_text_alert(env: &mut crate::Environment, alert: id) -> bool {
+                   let window_bounds: CGRect = msg![env; window bounds];
+           
+                   let panel_width = (window_bounds.size.width - 32.0).clamp(180.0, 280.0);
+          -        let content_height = 132.0;
+          +        let content_height = if has_text { 132.0 } else { 142.0 };
+                   let button_count: NSUInteger = msg![env; alert numberOfButtons];
+                   let columns = if button_count == 2 { 2 } else { 1 };
+                   let button_rows = button_count.div_ceil(columns);
+          @@ -144,38 +145,40 @@ fn show_text_alert(env: &mut crate::Environment, alert: id) -> bool {
+                           message,
+                           CGRect {
+                               origin: CGPoint { x: 12.0, y: 36.0 },
+          -                    size: CGSize { width: inner_width, height: 42.0 },
+          +                    size: CGSize { width: inner_width, height: if has_text { 42.0 } else { 88.0 } },
+                           },
+                           13.0,
+                           false,
+                       );
+                   }
+           
+          -        // Keep the app's own text field, but place it inside the panel: apps
+          -        // position it relative to the real alert, whose geometry we do not
+          -        // reproduce.
+          -        let field_frame: CGRect = msg![env; text_field frame];
+          -        let field_height = if field_frame.size.height > 8.0 {
+          -            field_frame.size.height
+          -        } else {
+          -            28.0
+          -        };
+          -        let field_rect = CGRect {
+          -            origin: CGPoint {
+          -                x: 12.0,
+          -                y: content_height - field_height - 14.0,
+          -            },
+          -            size: CGSize {
+          -                width: inner_width,
+          -                height: field_height,
+          -            },
+          -        };
+          -        let _: () = msg![env; text_field setFrame:field_rect];
+          -        // `UIView::setFrame:` only forwards `-layoutSubviews` to a subview
+          -        // whose size changed, so a text field whose label started at zero size
+          -        // would keep an empty label frame (and therefore draw no text).
+          -        let _: () = msg![env; text_field layoutSubviews];
+          -        let _: () = msg![env; panel addSubview:text_field];
+          +        if has_text {
+          +            // Keep the app's own text field, but place it inside the panel: apps
+          +            // position it relative to the real alert, whose geometry we do not
+          +            // reproduce.
+          +            let field_frame: CGRect = msg![env; text_field frame];
+          +            let field_height = if field_frame.size.height > 8.0 {
+          +                field_frame.size.height
+          +            } else {
+          +                28.0
+          +            };
+          +            let field_rect = CGRect {
+          +                origin: CGPoint {
+          +                    x: 12.0,
+          +                    y: content_height - field_height - 14.0,
+          +                },
+          +                size: CGSize {
+          +                    width: inner_width,
+          +                    height: field_height,
+          +                },
+          +            };
+          +            let _: () = msg![env; text_field setFrame:field_rect];
+          +            // `UIView::setFrame:` only forwards `-layoutSubviews` to a subview
+          +            // whose size changed, so a text field whose label started at zero size
+          +            // would keep an empty label frame (and therefore draw no text).
+          +            let _: () = msg![env; text_field layoutSubviews];
+          +            let _: () = msg![env; panel addSubview:text_field];
+          +        }
+                   if button_count != 0 {
+                       let action = env.objc.register_host_selector(
+                           "_touchHLE_textAlertButtonTapped:".to_string(), &mut env.mem
+          @@ -220,15 +223,33 @@ fn show_text_alert(env: &mut crate::Environment, alert: id) -> bool {
+                   let _: () = msg![env; panel setHidden:hidden];
+                   let _: () = msg![env; panel setAlpha:alpha];
+           
+          -        let _: () = msg![env; window addSubview:panel];
+          -
+          -        env.objc.borrow_mut::<UIAlertViewHostObject>(alert).panel = panel;
+          -        log!(
+          -            "UIAlertView: hosting the text field {:?} in a panel {:?} so the host keyboard can be used",
+          -            text_field,
+          -            panel
+          -        );
+          +        if has_text {
+          +            let _: () = msg![env; window addSubview:panel];
+          +            env.objc.borrow_mut::<UIAlertViewHostObject>(alert).panel = panel;
+          +            log!("UIAlertView: hosting text field {:?} in panel {:?}", text_field, panel);
+          +        } else {
+          +            // Modal backdrop covers the guest window. Its child panel stays
+          +            // in the existing compositor, so SDL cannot hide a native dialog
+          +            // behind the opaque host presentation window.
+          +            let backdrop: id = msg_class![env; UIView alloc];
+          +            let backdrop: id = msg![env; backdrop initWithFrame:window_bounds];
+          +            let shade: id = msg_class![env; UIColor colorWithWhite:0.0 alpha:0.40];
+          +            let _: () = msg![env; backdrop setBackgroundColor:shade];
+          +            let _: () = msg![env; backdrop setUserInteractionEnabled:true];
+          +            let _: () = msg![env; backdrop setHidden:hidden];
+          +            let _: () = msg![env; backdrop setAlpha:alpha];
+          +            let _: () = msg![env; panel setHidden:false];
+          +            let _: () = msg![env; panel setAlpha:1.0];
+          +            let _: () = msg![env; backdrop addSubview:panel];
+          +            release(env, panel);
+          +            let _: () = msg![env; window addSubview:backdrop];
+          +            env.objc.borrow_mut::<UIAlertViewHostObject>(alert).panel = backdrop;
+          +            log!("NATIVE-ALERT guest modal panel shown");
+          +        }
+               } else {
+          +        if !has_text {
+          +            return false;
+          +        }
+                   log!(
+                       "UIAlertView: no key window; making the text field {:?} the first responder without a panel",
+                       text_field
+          @@ -237,6 +258,9 @@ fn show_text_alert(env: &mut crate::Environment, alert: id) -> bool {
+           
+               retain(env, alert);
+               env.objc.borrow_mut::<UIAlertViewHostObject>(alert).text_panel_shown = true;
+          +    if !has_text {
+          +        return true;
+          +    }
+               env.framework_state.uikit.ui_alert_view.active_text_alert = Some(alert);
+               let became: bool = msg![env; text_field becomeFirstResponder];
+               if !became && env.framework_state.uikit.ui_alert_view.active_text_alert == Some(alert) {
+          @@ -266,7 +290,7 @@ fn panel_transform_for_orientation(
+               }
+           }
+           
+          -/// Undoes [show_text_alert]: drops the panel, stops editing. Safe to call for
+          +/// Undoes [show_alert_panel]: drops the panel, stops editing. Safe to call for
+           /// alerts that never had a text field.
+           fn teardown_text_alert(env: &mut crate::Environment, alert: id) {
+               let (panel, text_field) = {
+          @@ -330,6 +354,11 @@ fn add_alert_label(
+               let _: () = msg![env; label setTextColor:white];
+               let _: () = msg![env; label setFont:font];
+               let _: () = msg![env; label setText:text];
+          +    if !bold {
+          +        let _: () = msg![env; label setNumberOfLines:0];
+          +        let mode = crate::frameworks::uikit::ui_font::UILineBreakModeWordWrap;
+          +        let _: () = msg![env; label setLineBreakMode:mode];
+          +    }
+               let _: () = msg![env; panel addSubview:label];
+               release(env, label);
+           }
+          @@ -638,7 +667,7 @@ pub const CLASSES: ClassExports = objc_classes! {
+               // a small panel of real views instead, so the host keyboard opens, the
+               // text and button actions are delivered to the guest as usual.
+               if env.objc.borrow::<UIAlertViewHostObject>(this).text_field != nil {
+          -        if show_text_alert(env, this) {
+          +        if show_alert_panel(env, this, false) {
+                       return;
+                   }
+               }
+          @@ -678,6 +707,14 @@ pub const CLASSES: ClassExports = objc_classes! {
+                   return;
+               }
+           
+          +    #[cfg(target_os = "ios")]
+          +    if crate::host_frame_sink().is_some()
+          +        && env.objc.borrow::<UIAlertViewHostObject>(this).text_field == nil
+          +        && show_alert_panel(env, this, true)
+          +    {
+          +        return;
+          +    }
+          +
+               let title_str: String = if raw_title.is_empty() { "Alert".into() } else { raw_title };
+               let message_str: String = raw_message;
+           
+          POLISH_PATCH_END
+          git -C emulator apply --check ../ios-polish.patch
+          git -C emulator apply ../ios-polish.patch
+          git -C emulator diff --check
+          git -C emulator diff --stat
+
       - name: Select Xcode
         shell: bash
         run: |
@@ -1113,130 +2432,10 @@ jobs:
           tar xzf boost.tar.gz -C vendor
           mv vendor/boost_1_81_0 vendor/boost
 
-      - name: Route SDL2 dialogs and text input to the visible UIKit window
-        working-directory: emulator
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - vendor/SDL <<'SDL_NATIVE_UI_PY'
-          """Patch the vendored SDL2 UIKit backend before build-sdl-shared.sh copies it.
-          Fail on an unfamiliar source layout rather than silently ship a no-op.
-          """
-          from pathlib import Path
-          import re
-          import sys
-
-          root = Path(sys.argv[1])
-          base = root / 'src/video/uikit'
-          helper = r'''
-          /* HyperHLE: the visible native presenter is a different UIWindow from SDL. */
-          static UIWindow *HyperHLE_NativeGameWindow(void)
-          {
-              if (@available(iOS 13.0, tvOS 13.0, *)) {
-                  for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-                      if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-                      if (scene.activationState != UISceneActivationStateForegroundActive &&
-                          scene.activationState != UISceneActivationStateForegroundInactive) continue;
-                      for (UIWindow *candidate in ((UIWindowScene *)scene).windows) {
-                          if ([candidate.accessibilityIdentifier isEqualToString:@"touchHLE.gameControls"] &&
-                              [candidate isOpaque] && ![candidate isHidden] && candidate.rootViewController) {
-                              return candidate;
-                          }
-                      }
-                  }
-              }
-              return nil;
-          }
-          '''
-
-          def exactly(text, pattern, replacement, desc):
-              out, count = re.subn(pattern, replacement, text, flags=re.MULTILINE)
-              if count != 1:
-                  raise SystemExit(f'{desc}: expected one anchor, found {count}')
-              return out
-
-          alert_path = base / 'SDL_uikitmessagebox.m'
-          s = alert_path.read_text()
-          s = exactly(s, r'^(static\s+BOOL\s+UIKit_ShowMessageBoxAlertController\s*\()',
-                      lambda m: '#include <stdio.h>\n' + helper + '\n' + m[0], 'alert helper')
-          # SDL2 already implements UIAlertController actions and waits for the selected
-          # button. Give it a dedicated normal UIWindow ABOVE our native game overlay.
-          # Retain the original path for SDL-only output and never fake a button press.
-          s = exactly(s, r'^(\s*)if\s*\(window\s*==\s*nil\s*\|\|\s*window\.rootViewController\s*==\s*nil\)\s*\{',
-                      lambda m: '\n    UIWindow *hyperhleNativeWindow = HyperHLE_NativeGameWindow();\n'
-                      '''    if (hyperhleNativeWindow) {
-                  if (@available(iOS 13.0, tvOS 13.0, *)) {
-                      alertwindow = [[UIWindow alloc] initWithWindowScene:hyperhleNativeWindow.windowScene];
-                      alertwindow.rootViewController = [[UIViewController alloc] init];
-                      alertwindow.windowLevel = UIWindowLevelAlert + 1;
-                      alertwindow.backgroundColor = [UIColor clearColor];
-                      alertwindow.opaque = NO;
-                      window = alertwindow;
-                      [alertwindow makeKeyAndVisible];
-                      fprintf(stderr, "NATIVE-ALERT presenting above native game window\\n");
-                  }
-              }\n''' + m[0], 'alert window selection')
-          s = exactly(s, r'(\[window\.rootViewController\s+presentViewController:alert\s+animated:)YES(\s+completion:nil\];)',
-                      lambda m: m[1] + '(hyperhleNativeWindow == nil)' + m[2], 'alert presentation')
-          # SDL's wait loop remains unchanged. Once the alert has closed, restore the
-          # game window's key status for touch/keyboard. Preserve SDL's return/button ID.
-          s = exactly(s, r'^(\s*)UIKit_ForceUpdateHomeIndicator\(\);',
-                      lambda m: '\n    if (hyperhleNativeWindow && ![hyperhleNativeWindow isHidden]) {\n'
-                      '        [hyperhleNativeWindow makeKeyWindow];\n'
-                      '        fprintf(stderr, "NATIVE-ALERT completed\\n");\n'
-                      '    }\n' + m[0], 'restore native game window')
-
-          keyboard_path = base / 'SDL_uikitviewcontroller.m'
-          k = keyboard_path.read_text()
-          k = exactly(k, r'^(@implementation\s+SDL_uikitviewcontroller\b)',
-                      lambda m: '#include <stdio.h>\n' + helper + '\n' + m[0], 'keyboard helper')
-          # SDL2 owns the hidden UITextField and its delegate. Reparent it into the
-          # actual visible window before asking UIKit to show the keyboard; do not
-          # replace its delegate or synthesize guest text. On hide restore its parent.
-          show_pattern = r'(?m)^([ \t]*)\[textField becomeFirstResponder\];[ \t]*$'
-          def show(m):
-              indent = m[1]
-              body = r'''UIWindow *hhKeyboardWindow = HyperHLE_NativeGameWindow();
-          if (hhKeyboardWindow) {
-              UIView *hhKeyboardParent = hhKeyboardWindow.rootViewController.view;
-              if (textField.superview != hhKeyboardParent) {
-                  [textField removeFromSuperview];
-                  [hhKeyboardParent addSubview:textField];
-              }
-              [hhKeyboardWindow makeKeyWindow];
-          }
-          BOOL hhKeyboardFocused = [textField becomeFirstResponder];
-          if (hhKeyboardWindow) {
-              fprintf(stderr, "NATIVE-KEYBOARD focus=%d key=%d\n", hhKeyboardFocused, hhKeyboardWindow.isKeyWindow);
-          }'''
-              # Scope the locals even when SDL's existing method contains multiple calls.
-              return indent + '{\n' + '\n'.join(indent+'    '+line for line in body.splitlines()) + '\n' + indent + '}'
-          k, show_count = re.subn(show_pattern, show, k)
-          if show_count < 1:
-              raise SystemExit('SDL2 keyboard: no standalone [textField becomeFirstResponder] anchor')
-          hide_pattern = r'(?m)^([ \t]*)\[textField resignFirstResponder\];[ \t]*$'
-          def hide(m):
-              i = m[1]
-              return m[0] + '\n' + i + '''if ([textField.window.accessibilityIdentifier isEqualToString:@"touchHLE.gameControls"]) {
-          ''' + i + '    [textField removeFromSuperview];\n' + i + '    [self.view addSubview:textField];\n' + i + '    fprintf(stderr, "NATIVE-KEYBOARD restored SDL text field\\n");\n' + i + '}'
-          k, hide_count = re.subn(hide_pattern, hide, k)
-          if hide_count < 1:
-              raise SystemExit('SDL2 keyboard: no standalone [textField resignFirstResponder] anchor')
-          # Write only after all anchors passed so failure is recoverable.
-          alert_path.write_text(s)
-          keyboard_path.write_text(k)
-          print(f'Patched native SDL2 dialogs and keyboard (show sites={show_count}, hide sites={hide_count})')
-          SDL_NATIVE_UI_PY
-
       - name: Build shared SDL2 for a physical iPhone
         working-directory: emulator
         shell: bash
-        run: |
-          set -euo pipefail
-          sh platform/ios/scripts/build-sdl-shared.sh iphoneos
-          # Confirm that the actual source copied by the iOS build kept both changes.
-          grep -q 'NATIVE-ALERT presenting' build/sdl-ios-src/src/video/uikit/SDL_uikitmessagebox.m
-          grep -q 'NATIVE-KEYBOARD focus=' build/sdl-ios-src/src/video/uikit/SDL_uikitviewcontroller.m
+        run: sh platform/ios/scripts/build-sdl-shared.sh iphoneos
 
       - name: Build patched HyperHLE for ARM64 iOS
         working-directory: emulator
@@ -1267,14 +2466,55 @@ jobs:
       - name: Upload the unsigned IPA
         uses: actions/upload-artifact@v4
         with:
-          name: HyperHLE-iOS-Native-UI-60FPS
+          name: HyperHLE-iOS-Compatibility-v2
           path: emulator/dist/HyperHLE-iOS-unsigned.ipa
           if-no-files-found: error
 
-      - name: Upload compilation diagnostics on failure
-        if: failure()
+
+      - name: Upload iOS compile log
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: HyperHLE-iOS-Build-Log
           path: emulator/build.log
+          if-no-files-found: ignore
+
+      - name: Cache TestApp LLVM 12
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: emulator/tests/llvm
+          key: hyperhle-testapp-llvm12-macos-x64
+
+      - name: Download TestApp LLVM 12
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        working-directory: emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fL --retry 5 --retry-all-errors --retry-delay 5 -o llvm12.tar.xz 'https://github.com/llvm/llvm-project/releases/download/llvmorg-12.0.0/clang+llvm-12.0.0-x86_64-apple-darwin.tar.xz'
+          mkdir -p tests/llvm
+          tar -xf llvm12.tar.xz -C tests/llvm --strip-components=1
+          rm llvm12.tar.xz
+
+      - name: Download TestApp SDK
+        working-directory: emulator/tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fL --retry 5 --retry-all-errors --retry-delay 5 'https://github.com/touchHLE/common-3.0-sdk/releases/latest/download/common-3.0.sdk-macOS-universal.tar.gz' | tar xz
+
+      - name: Run full macOS regression suite including TestApp
+        working-directory: emulator
+        shell: bash
+        run: |
+          set -eo pipefail
+          cargo test --locked --target x86_64-apple-darwin 2>&1 | tee test.log
+
+      - name: Upload regression test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: HyperHLE-iOS-Regression-Log
+          path: emulator/test.log
           if-no-files-found: ignore
