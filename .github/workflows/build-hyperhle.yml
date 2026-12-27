@@ -1,4 +1,4 @@
-name: Build HyperHLE UI and texture diagnostics
+name: Build HyperHLE popover compatibility fix
 
 on:
   workflow_dispatch:
@@ -25,7 +25,7 @@ jobs:
           git -C emulator config core.autocrlf false
           git -C emulator checkout --detach 9450451241c8955c1f7860c93114995ef9d902a1
 
-      - name: Apply Foundation and UI compatibility patches
+      - name: Apply Foundation, UI and popover compatibility patches
         shell: bash
         run: |
           set -euo pipefail
@@ -693,6 +693,575 @@ jobs:
           UI_PATCH_END
           git -C emulator apply --check ../ui-compat.patch
           git -C emulator apply ../ui-compat.patch
+          cat > popover-compat.patch <<'POPOVER_PATCH_END'
+          --- a/src/frameworks/uikit/ui_popover_controller.rs
+          +++ b/src/frameworks/uikit/ui_popover_controller.rs
+          @@ -3,9 +3,12 @@
+            * License, v. 2.0. If a copy of the MPL was not distributed with this
+            * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+            */
+          -//! `UIPopoverController` (iPad only — stub implementation).
+          -
+          -use crate::frameworks::core_graphics::{CGRect, CGSize};
+          +//! Legacy iPad popover presentation using the existing UIKit view hierarchy.
+          +
+          +use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
+          +use crate::frameworks::uikit::ui_view::ui_control::UIControlEventTouchUpInside;
+          +use crate::Environment;
+          +use crate::window::DeviceOrientation;
+           use crate::frameworks::foundation::NSUInteger;
+           use crate::objc::{
+               id, msg, msg_class, nil, objc_classes, release, retain, ClassExports, HostObject, NSZonePtr,
+          @@ -39,8 +42,261 @@
+               background_color: id,
+               /// Arrow direction actually used (set after presentation).
+               popover_arrow_direction: UIPopoverArrowDirection,
+          +    /// Retained while presented; the child pointers are owned by this hierarchy.
+          +    overlay: id,
+          +    panel: id,
+          +    backdrop: id,
+          +    presented_view: id,
+          +    anchor_in_window: Option<CGRect>,
+          +    permitted_directions: UIPopoverArrowDirection,
+          +    laying_out: bool,
+           }
+           impl HostObject for UIPopoverControllerHostObject {}
+          +
+          +// All geometry operates on logical UIKit points, not drawable pixels.
+          +fn popover_frame(
+          +    canvas: CGRect,
+          +    requested: CGSize,
+          +    anchor: Option<CGRect>,
+          +    directions: UIPopoverArrowDirection,
+          +) -> (CGRect, UIPopoverArrowDirection) {
+          +    let margin = 12.0f32;
+          +    let gap = 10.0f32;
+          +    let cw = canvas.size.width;
+          +    let ch = canvas.size.height;
+          +    let mx = margin.min(cw * 0.1);
+          +    let my = margin.min(ch * 0.1);
+          +    let w = if requested.width.is_finite() && requested.width > 0.0 { requested.width } else { 320.0 };
+          +    let h = if requested.height.is_finite() && requested.height > 0.0 { requested.height } else { 480.0 };
+          +    let w = w.min((cw - 2.0 * mx).max(1.0));
+          +    let h = h.min((ch - 2.0 * my).max(1.0));
+          +    let min_x = canvas.origin.x + mx;
+          +    let min_y = canvas.origin.y + my;
+          +    let max_x = (canvas.origin.x + cw - mx - w).max(min_x);
+          +    let max_y = (canvas.origin.y + ch - my - h).max(min_y);
+          +    let mut x = canvas.origin.x + (cw - w) * 0.5;
+          +    let mut y = canvas.origin.y + (ch - h) * 0.5;
+          +    let mut direction = UIPopoverArrowDirectionUnknown;
+          +    if let Some(a) = anchor.filter(|a| {
+          +        a.origin.x.is_finite() && a.origin.y.is_finite()
+          +            && a.size.width.is_finite() && a.size.height.is_finite()
+          +            && a.size.width >= 0.0 && a.size.height >= 0.0
+          +            && a.origin.x + a.size.width >= canvas.origin.x
+          +            && a.origin.y + a.size.height >= canvas.origin.y
+          +            && a.origin.x <= canvas.origin.x + cw
+          +            && a.origin.y <= canvas.origin.y + ch
+          +    }) {
+          +        let ax = a.origin.x;
+          +        let ay = a.origin.y;
+          +        let aw = a.size.width;
+          +        let ah = a.size.height;
+          +        // An up arrow means the panel is below the anchor, and so on.
+          +        let candidates = [
+          +            (UIPopoverArrowDirectionUp, ax + (aw - w) * 0.5, ay + ah + gap),
+          +            (UIPopoverArrowDirectionDown, ax + (aw - w) * 0.5, ay - gap - h),
+          +            (UIPopoverArrowDirectionLeft, ax + aw + gap, ay + (ah - h) * 0.5),
+          +            (UIPopoverArrowDirectionRight, ax - gap - w, ay + (ah - h) * 0.5),
+          +        ];
+          +        for (dir, px, py) in candidates {
+          +            if directions & dir == 0 { continue; }
+          +            let fits = if dir == UIPopoverArrowDirectionUp || dir == UIPopoverArrowDirectionDown {
+          +                py >= min_y && py <= max_y
+          +            } else {
+          +                px >= min_x && px <= max_x
+          +            };
+          +            if fits {
+          +                x = px;
+          +                y = py;
+          +                direction = dir;
+          +                break;
+          +            }
+          +        }
+          +    }
+          +    (CGRect {
+          +        origin: CGPoint { x: x.clamp(min_x, max_x), y: y.clamp(min_y, max_y) },
+          +        size: CGSize { width: w, height: h },
+          +    }, direction)
+          +}
+          +
+          +fn layout_popover(env: &mut Environment, this: id) {
+          +    let (overlay, panel, view, anchor, size, directions) = {
+          +        let h = env.objc.borrow::<UIPopoverControllerHostObject>(this);
+          +        (h.overlay, h.panel, h.presented_view, h.anchor_in_window, h.popover_content_size, h.permitted_directions)
+          +    };
+          +    if overlay == nil || panel == nil || view == nil
+          +        || env.objc.borrow::<UIPopoverControllerHostObject>(this).laying_out { return; }
+          +    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).laying_out = true;
+          +    retain(env, this);
+          +    retain(env, overlay);
+          +    retain(env, panel);
+          +    retain(env, view);
+          +    let window: id = msg![env; overlay window];
+          +    let canvas: CGRect = msg![env; overlay bounds];
+          +    let anchor = if window == nil { None } else {
+          +        anchor.map(|rect| -> CGRect { msg![env; overlay convertRect:rect fromView:window] })
+          +    };
+          +    let (frame, arrow) = popover_frame(canvas, size, anchor, directions);
+          +    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).popover_arrow_direction = arrow;
+          +    () = msg![env; panel setFrame:frame];
+          +    if env.objc.borrow::<UIPopoverControllerHostObject>(this).overlay == overlay {
+          +        let panel_bounds: CGRect = msg![env; panel bounds];
+          +        () = msg![env; view setFrame:panel_bounds];
+          +        () = msg![env; view setNeedsLayout];
+          +        () = msg![env; view layoutIfNeeded];
+          +    }
+          +    if env.objc.borrow::<UIPopoverControllerHostObject>(this).overlay == overlay {
+          +        env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).laying_out = false;
+          +    }
+          +    log!("POPOVER-DIAG layout controller={:?} overlay={:?} frame={:?} arrow={:#x}", this, overlay, frame, arrow);
+          +    release(env, view);
+          +    release(env, panel);
+          +    release(env, overlay);
+          +    release(env, this);
+          +}
+          +
+          +// Take the hierarchy before invoking guest code, so a delegate can present
+          +// another popover from a dismissal callback without destroying the new one.
+          +fn detach_popover(env: &mut Environment, this: id, animated: bool, appearance: bool) {
+          +    let (overlay, panel, backdrop, view, vc, was_visible) = {
+          +        let h = env.objc.borrow_mut::<UIPopoverControllerHostObject>(this);
+          +        let result = (h.overlay, h.panel, h.backdrop, h.presented_view, h.content_view_controller, h.popover_visible);
+          +        h.laying_out = false;
+          +        h.overlay = nil;
+          +        h.panel = nil;
+          +        h.backdrop = nil;
+          +        h.presented_view = nil;
+          +        h.popover_visible = false;
+          +        h.popover_arrow_direction = UIPopoverArrowDirectionUnknown;
+          +        result
+          +    };
+          +    if overlay == nil { return; }
+          +    if backdrop != nil {
+          +        let sel = env.objc.lookup_selector_or_register("_touchHLE_popoverOutsideTap:", &mut env.mem);
+          +        () = msg![env; backdrop removeTarget:this action:sel forControlEvents:UIControlEventTouchUpInside];
+          +    }
+          +    retain(env, vc);
+          +    if appearance && was_visible { () = msg![env; vc viewWillDisappear:animated]; }
+          +    if view != nil {
+          +        let parent: id = msg![env; view superview];
+          +        if parent == panel { () = msg![env; view removeFromSuperview]; }
+          +    }
+          +    () = msg![env; overlay removeFromSuperview];
+          +    if appearance && was_visible { () = msg![env; vc viewDidDisappear:animated]; }
+          +    release(env, overlay);
+          +    release(env, vc);
+          +    log!("POPOVER-DIAG detached {:?}", this);
+          +}
+          +
+          +fn show_popover(
+          +    env: &mut Environment,
+          +    this: id,
+          +    window: id,
+          +    anchor: Option<CGRect>,
+          +    directions: UIPopoverArrowDirection,
+          +    animated: bool,
+          +) {
+          +    if window == nil {
+          +        log!("POPOVER-DIAG no visible UIWindow for {:?}", this);
+          +        return;
+          +    }
+          +    retain(env, this);
+          +    retain(env, window);
+          +    let current = env.objc.borrow::<UIPopoverControllerHostObject>(this).overlay;
+          +    if current != nil {
+          +        let existing_window: id = msg![env; current window];
+          +        if existing_window == window {
+          +            let h = env.objc.borrow_mut::<UIPopoverControllerHostObject>(this);
+          +            h.anchor_in_window = anchor;
+          +            h.permitted_directions = directions;
+          +            layout_popover(env, this);
+          +            release(env, window);
+          +            release(env, this);
+          +            return;
+          +        }
+          +        detach_popover(env, this, animated, true);
+          +    }
+          +    let vc = env.objc.borrow::<UIPopoverControllerHostObject>(this).content_view_controller;
+          +    retain(env, vc);
+          +    let view: id = if vc == nil { nil } else { msg![env; vc view] };
+          +    if view == nil {
+          +        log!("POPOVER-DIAG content has no view {:?}", vc);
+          +        release(env, vc);
+          +        release(env, window);
+          +        release(env, this);
+          +        return;
+          +    }
+          +    retain(env, view);
+          +    let window_bounds: CGRect = msg![env; window bounds];
+          +    // Legacy UIKit stores window coordinates in portrait even in landscape.
+          +    // The full-window wrapper is oriented independently of the GL view.
+          +    let mut pose = env.window().current_rotation();
+          +    if env.options.interface_oriented_screen
+          +        || env.options.landscape_uiscreen_bounds
+          +        || (pose.is_landscape() && window_bounds.size.width >= window_bounds.size.height)
+          +    {
+          +        pose = DeviceOrientation::Portrait;
+          +    }
+          +    let (bounds, center, transform) = super::ui_orientation::oriented_view_geometry(window_bounds, pose);
+          +    let overlay: id = msg_class![env; UIView alloc];
+          +    let overlay: id = msg![env; overlay initWithFrame:window_bounds];
+          +    () = msg![env; overlay setOpaque:false];
+          +    () = msg![env; overlay setTransform:transform];
+          +    () = msg![env; overlay setCenter:center];
+          +    () = msg![env; overlay setBounds:bounds];
+          +
+          +    let backdrop: id = msg_class![env; UIControl alloc];
+          +    let backdrop: id = msg![env; backdrop initWithFrame:bounds];
+          +    let shade: id = msg_class![env; UIColor colorWithWhite:0.0f32 alpha:0.24f32];
+          +    () = msg![env; backdrop setOpaque:false];
+          +    () = msg![env; backdrop setBackgroundColor:shade];
+          +    let tap = env.objc.lookup_selector_or_register("_touchHLE_popoverOutsideTap:", &mut env.mem);
+          +    () = msg![env; backdrop addTarget:this action:tap forControlEvents:UIControlEventTouchUpInside];
+          +    () = msg![env; overlay addSubview:backdrop];
+          +    release(env, backdrop);
+          +
+          +    let panel: id = msg_class![env; UIView alloc];
+          +    let panel: id = msg![env; panel initWithFrame:bounds];
+          +    let color = env.objc.borrow::<UIPopoverControllerHostObject>(this).background_color;
+          +    let color: id = if color == nil { msg_class![env; UIColor whiteColor] } else { color };
+          +    () = msg![env; panel setBackgroundColor:color];
+          +    () = msg![env; panel setClipsToBounds:true];
+          +    () = msg![env; view setHidden:false];
+          +    () = msg![env; panel addSubview:view];
+          +    () = msg![env; overlay addSubview:panel];
+          +    release(env, panel);
+          +
+          +    // Keep an extra local reference across all guest callbacks.
+          +    retain(env, overlay);
+          +    {
+          +        let h = env.objc.borrow_mut::<UIPopoverControllerHostObject>(this);
+          +        h.overlay = overlay;
+          +        h.panel = panel;
+          +        h.backdrop = backdrop;
+          +        h.presented_view = view;
+          +        h.anchor_in_window = anchor;
+          +        h.permitted_directions = directions;
+          +        h.popover_visible = true;
+          +    }
+          +    () = msg![env; vc viewWillAppear:animated];
+          +    if env.objc.borrow::<UIPopoverControllerHostObject>(this).overlay == overlay {
+          +        () = msg![env; window addSubview:overlay];
+          +        layout_popover(env, this);
+          +        if env.objc.borrow::<UIPopoverControllerHostObject>(this).overlay == overlay {
+          +            () = msg![env; vc viewDidAppear:animated];
+          +            log!("POPOVER-DIAG attached {:?} content={:?} window={:?} pose={:?}", this, vc, window, pose);
+          +        }
+          +    }
+          +    release(env, overlay);
+          +    release(env, view);
+          +    release(env, vc);
+          +    release(env, window);
+          +    release(env, this);
+          +}
+          +
+          +fn presentation_window(env: &mut Environment, source: id) -> id {
+          +    let window: id = if source == nil { nil } else { msg![env; source window] };
+          +    if window != nil { window } else { super::ui_view::ui_window::key_or_visible_window(env) }
+          +}
+           
+           pub const CLASSES: ClassExports = objc_classes! {
+           
+          @@ -61,6 +317,7 @@
+                   passthrough_views: nil,
+                   background_color: nil,
+                   popover_arrow_direction: UIPopoverArrowDirectionUnknown,
+          +        ..Default::default()
+               });
+               env.objc.alloc_object(this, host_object, &mut env.mem)
+           }
+          @@ -94,7 +351,7 @@
+           
+               // Use the VC's preferredContentSize as the initial popover size if set.
+               if view_controller != nil {
+          -        let preferred: CGSize = msg![env; view_controller preferredContentSize];
+          +        let preferred: CGSize = msg![env; view_controller contentSizeForViewInPopover];
+                   if preferred.width > 0.0 && preferred.height > 0.0 {
+                       env.objc.borrow_mut::<UIPopoverControllerHostObject>(this)
+                           .popover_content_size = preferred;
+          @@ -108,6 +365,7 @@
+           // =========================================================================
+           
+           - (())dealloc {
+          +    detach_popover(env, this, false, false);
+               let host = env.objc.borrow::<UIPopoverControllerHostObject>(this);
+               let (vc, delegate, passthrough, bg) = (
+                   host.content_view_controller,
+          @@ -134,13 +392,24 @@
+               let _: () = msg![env; this setContentViewController:view_controller animated:false];
+           }
+           
+          -- (())setContentViewController:(id)view_controller animated:(bool)_animated {
+          -    let old = env.objc.borrow::<UIPopoverControllerHostObject>(this)
+          -        .content_view_controller;
+          -    release(env, old);
+          +- (())setContentViewController:(id)view_controller animated:(bool)animated {
+          +    let (old, overlay, anchor, directions) = {
+          +        let h = env.objc.borrow::<UIPopoverControllerHostObject>(this);
+          +        (h.content_view_controller, h.overlay, h.anchor_in_window, h.permitted_directions)
+          +    };
+          +    if old == view_controller { return; }
+          +    retain(env, this);
+               retain(env, view_controller);
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this)
+          -        .content_view_controller = view_controller;
+          +    let window: id = if overlay == nil { nil } else { msg![env; overlay window] };
+          +    retain(env, window);
+          +    if overlay != nil { detach_popover(env, this, animated, true); }
+          +    let previous = std::mem::replace(&mut env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).content_view_controller, view_controller);
+          +    release(env, previous);
+          +    if window != nil && view_controller != nil {
+          +        show_popover(env, this, window, anchor, directions, animated);
+          +    }
+          +    release(env, window);
+          +    release(env, this);
+           }
+           
+           // =========================================================================
+          @@ -156,8 +425,10 @@
+           }
+           
+           - (())setPopoverContentSize:(CGSize)size animated:(bool)_animated {
+          +    if env.objc.borrow::<UIPopoverControllerHostObject>(this).popover_content_size == size { return; }
+               env.objc.borrow_mut::<UIPopoverControllerHostObject>(this)
+                   .popover_content_size = size;
+          +    layout_popover(env, this);
+           }
+           
+           // =========================================================================
+          @@ -169,10 +440,9 @@
+           }
+           
+           - (())setDelegate:(id)delegate {
+          -    let old = env.objc.borrow::<UIPopoverControllerHostObject>(this).delegate;
+          +    retain(env, delegate);
+          +    let old = std::mem::replace(&mut env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).delegate, delegate);
+               release(env, old);
+          -    retain(env, delegate);
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).delegate = delegate;
+           }
+           
+           // =========================================================================
+          @@ -184,10 +454,9 @@
+           }
+           
+           - (())setPassthroughViews:(id)views { // NSArray*
+          -    let old = env.objc.borrow::<UIPopoverControllerHostObject>(this).passthrough_views;
+          +    retain(env, views);
+          +    let old = std::mem::replace(&mut env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).passthrough_views, views);
+               release(env, old);
+          -    retain(env, views);
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).passthrough_views = views;
+           }
+           
+           // =========================================================================
+          @@ -199,10 +468,14 @@
+           }
+           
+           - (())setBackgroundColor:(id)color { // UIColor*
+          -    let old = env.objc.borrow::<UIPopoverControllerHostObject>(this).background_color;
+          +    retain(env, color);
+          +    let old = std::mem::replace(&mut env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).background_color, color);
+               release(env, old);
+          -    retain(env, color);
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).background_color = color;
+          +    let panel = env.objc.borrow::<UIPopoverControllerHostObject>(this).panel;
+          +    if panel != nil {
+          +        let bg: id = if color == nil { msg_class![env; UIColor whiteColor] } else { color };
+          +        () = msg![env; panel setBackgroundColor:bg];
+          +    }
+           }
+           
+           // =========================================================================
+          @@ -219,62 +492,68 @@
+           
+           // =========================================================================
+           // MARK: - Presentation
+          -// touchHLE has no popover UI.
+          -// We immediately fire the delegate's
+          -// popoverControllerDidDismissPopover: so the app can clean up, matching
+          -// the pattern used for other picker/sheet controllers.
+           // =========================================================================
+           
+           - (())presentPopoverFromRect:(CGRect)rect
+          -                      inView:(id)_view
+          +                      inView:(id)view
+               permittedArrowDirections:(UIPopoverArrowDirection)arrow_directions
+          -                    animated:(bool)_animated {
+          -    log_dbg!(
+          -        "UIPopoverController presentPopoverFromRect:{:?} arrowDirections:{:#x} — dismissing immediately",
+          -        rect, arrow_directions
+          -    );
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).popover_visible = true;
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this)
+          -        .popover_arrow_direction = UIPopoverArrowDirectionUnknown;
+          -
+          -    let _: () = msg![env; this dismissPopoverAnimated:false];
+          -}
+          -
+          -- (())presentPopoverFromBarButtonItem:(id)_item
+          +                    animated:(bool)animated {
+          +    let window = presentation_window(env, view);
+          +    let anchor = if view == nil || window == nil { None } else {
+          +        let source_window: id = msg![env; view window];
+          +        if source_window != window { None } else {
+          +            let converted: CGRect = msg![env; view convertRect:rect toView:window];
+          +            Some(converted)
+          +        }
+          +    };
+          +    log!("POPOVER-DIAG presentFromRect {:?} rect={:?} window={:?}", this, rect, window);
+          +    show_popover(env, this, window, anchor, arrow_directions, animated);
+          +}
+          +
+          +- (())presentPopoverFromBarButtonItem:(id)item
+                        permittedArrowDirections:(UIPopoverArrowDirection)arrow_directions
+          -                             animated:(bool)_animated {
+          -    log_dbg!(
+          -        "UIPopoverController presentPopoverFromBarButtonItem: arrowDirections:{:#x} — dismissing immediately",
+          -        arrow_directions
+          -    );
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).popover_visible = true;
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this)
+          -        .popover_arrow_direction = UIPopoverArrowDirectionUnknown;
+          -
+          -    let _: () = msg![env; this dismissPopoverAnimated:false];
+          -}
+          -
+          -// =========================================================================
+          -// MARK: - Dismissal
+          -// =========================================================================
+          -
+          -- (())dismissPopoverAnimated:(bool)_animated {
+          -    if !env.objc.borrow::<UIPopoverControllerHostObject>(this).popover_visible {
+          -        return;
+          -    }
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this).popover_visible = false;
+          -    env.objc.borrow_mut::<UIPopoverControllerHostObject>(this)
+          -        .popover_arrow_direction = UIPopoverArrowDirectionUnknown;
+          -
+          +                             animated:(bool)animated {
+          +    let source: id = if item == nil { nil } else { msg![env; item customView] };
+          +    let window = presentation_window(env, source);
+          +    let anchor = if window == nil || source == nil { None } else {
+          +        let rect: CGRect = msg![env; source bounds];
+          +        let converted: CGRect = msg![env; source convertRect:rect toView:window];
+          +        Some(converted)
+          +    };
+          +    log!("POPOVER-DIAG presentFromBarButtonItem {:?} window={:?}", this, window);
+          +    show_popover(env, this, window, anchor, arrow_directions, animated);
+          +}
+          +
+          +// Programmatic dismissal does not notify the user-dismissal delegate.
+          +- (())dismissPopoverAnimated:(bool)animated {
+          +    retain(env, this);
+          +    detach_popover(env, this, animated, true);
+          +    release(env, this);
+          +}
+          +
+          +// Only a tap outside the content is a user dismissal. Honor the delegate's
+          +// veto and notification, and protect the controller through reentrant calls.
+          +- (())_touchHLE_popoverOutsideTap:(id)_sender {
+          +    let original_overlay = env.objc.borrow::<UIPopoverControllerHostObject>(this).overlay;
+          +    if original_overlay == nil { return; }
+          +    retain(env, this);
+               let delegate = env.objc.borrow::<UIPopoverControllerHostObject>(this).delegate;
+          -    if delegate != nil {
+          -        let sel = env.objc
+          -            .lookup_selector_or_register("popoverControllerDidDismissPopover:", &mut env.mem);
+          +    retain(env, delegate);
+          +    let can_dismiss = if delegate == nil { true } else {
+          +        let sel = env.objc.lookup_selector_or_register("popoverControllerShouldDismissPopover:", &mut env.mem);
+                   let responds: bool = msg![env; delegate respondsToSelector:sel];
+          -        if responds {
+          -            let _: () = msg![env; delegate popoverControllerDidDismissPopover:this];
+          +        if responds { msg![env; delegate popoverControllerShouldDismissPopover:this] } else { true }
+          +    };
+          +    if can_dismiss && env.objc.borrow::<UIPopoverControllerHostObject>(this).overlay == original_overlay {
+          +        detach_popover(env, this, true, true);
+          +        if delegate != nil {
+          +            let sel = env.objc.lookup_selector_or_register("popoverControllerDidDismissPopover:", &mut env.mem);
+          +            let responds: bool = msg![env; delegate respondsToSelector:sel];
+          +            if responds { () = msg![env; delegate popoverControllerDidDismissPopover:this]; }
+                   }
+               }
+          +    release(env, delegate);
+          +    release(env, this);
+           }
+           
+           // =========================================================================
+          @@ -302,3 +581,28 @@
+           @end
+           
+           };
+          +
+          +#[cfg(test)]
+          +mod tests {
+          +    use super::*;
+          +    fn rect(x: f32, y: f32, w: f32, h: f32) -> CGRect {
+          +        CGRect { origin: CGPoint { x, y }, size: CGSize { width: w, height: h } }
+          +    }
+          +    #[test]
+          +    fn oversized_popover_stays_inside_canvas() {
+          +        let (frame, _) = popover_frame(rect(0.0, 0.0, 1024.0, 768.0),
+          +            CGSize { width: 1400.0, height: 900.0 }, None, UIPopoverArrowDirectionAny);
+          +        assert!(frame.origin.x >= 0.0 && frame.origin.y >= 0.0);
+          +        assert!(frame.origin.x + frame.size.width <= 1024.0);
+          +        assert!(frame.origin.y + frame.size.height <= 768.0);
+          +    }
+          +    #[test]
+          +    fn uses_permitted_direction_when_it_fits() {
+          +        let (frame, direction) = popover_frame(rect(0.0, 0.0, 1024.0, 768.0),
+          +            CGSize { width: 320.0, height: 416.0 },
+          +            Some(rect(900.0, 40.0, 20.0, 20.0)), UIPopoverArrowDirectionUp);
+          +        assert_eq!(direction, UIPopoverArrowDirectionUp);
+          +        assert!(frame.origin.y >= 60.0);
+          +        assert!(frame.origin.x + frame.size.width <= 1024.0);
+          +    }
+          +}
+          --- a/src/frameworks/uikit/ui_view_controller.rs
+          +++ b/src/frameworks/uikit/ui_view_controller.rs
+          @@ -85,6 +85,7 @@
+               editing: bool,
+               wants_full_screen_layout: bool,
+               is_being_presented: bool,
+          +    preferred_content_size: CGSize,
+               /// When non-empty, the path (relative to the bundle resource path)
+               /// at which the storyboardc directory lives. Storyboard-instantiated
+               /// view controllers store the path so `-loadView` knows to load the
+          @@ -1006,13 +1007,11 @@
+           // =========================================================================
+           
+           - (CGSize)preferredContentSize {
+          -    // Return zero — the caller (UIPopoverController) uses a default size when
+          -    // this is zero.
+          -    CGSize { width: 0.0, height: 0.0 }
+          -}
+          -
+          -- (())setPreferredContentSize:(CGSize)_size {
+          -    // Stub — we don't render popovers, so we just swallow the value.
+          +    env.objc.borrow::<UIViewControllerHostObject>(this).preferred_content_size
+          +}
+          +
+          +- (())setPreferredContentSize:(CGSize)size {
+          +    env.objc.borrow_mut::<UIViewControllerHostObject>(this).preferred_content_size = size;
+           }
+           
+           // Deprecated predecessor (iOS 3.2–7.0)
+          POPOVER_PATCH_END
+          git -C emulator apply --check ../popover-compat.patch
+          git -C emulator apply ../popover-compat.patch
           git -C emulator diff --check
           git -C emulator diff --stat
           for try in 1 2 3; do
@@ -735,11 +1304,12 @@ jobs:
           cp emulator/target/release/HyperHLE.exe result/
           cp compat.patch result/
           cp ui-compat.patch result/
+          cp popover-compat.patch result/
 
       - name: Upload executable and patch
         uses: actions/upload-artifact@v4
         with:
-          name: HyperHLE-UI-Diagnostics-Windows
+          name: HyperHLE-Popover-Fix-Windows
           path: result/
           if-no-files-found: error
 
