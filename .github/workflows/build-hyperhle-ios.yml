@@ -1,4 +1,4 @@
-name: Build HyperHLE for iPhone (native UIKit output)
+name: Build HyperHLE for iPhone (native UI, keyboard, 60 FPS)
 
 on:
   workflow_dispatch:
@@ -322,7 +322,12 @@ jobs:
           git -C emulator apply ../compat.patch
           git -C emulator diff --check
           git -C emulator diff --stat
-          git -C emulator submodule update --init --recursive
+          git -C emulator submodule sync --recursive
+          for attempt in 1 2 3; do
+            if git -C emulator submodule update --init --recursive; then break; fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $((attempt * 15))
+          done
 
       - name: Apply native UIKit frame-output patch
         shell: bash
@@ -349,7 +354,7 @@ jobs:
            
                /// Cores are never unloaded: a core that has run a game leaves SDL and its
                /// audio and CPU state behind it, and there is nothing to gain from
-          @@ -102,10 +104,16 @@ final class EmulatorCore {
+          @@ -102,10 +104,27 @@ final class EmulatorCore {
                    return core
                }
            
@@ -358,17 +363,28 @@ jobs:
                    running = core
                    setenv("TOUCHHLE_DEFAULT_OPTIONS_FILE", core.kind.defaultOptionsFileName, 1)
           -        defer { running = nil }
+          +        let dpiKey = "SDL_VIDEO_HIGHDPI_DISABLED"
+          +        let previousDPI = getenv(dpiKey).map { String(cString: $0) }
+          +        let lowResolution = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
+          +            .first.map { FileManager.default.fileExists(
+          +                atPath: $0.appendingPathComponent("HyperHLE_low_resolution").path
+          +            ) } ?? false
           +        if nativeOutput {
+          +            if lowResolution {
+          +                setenv(dpiKey, "1", 1)
+          +            }
           +            core.setFrameSink?(touchhle_ios_native_frame_sink())
           +        }
           +        defer {
           +            core.setFrameSink?(nil)
+          +            if let previousDPI { setenv(dpiKey, previousDPI, 1) }
+          +            else { unsetenv(dpiKey) }
           +            running = nil
           +        }
                    return body()
                }
            
-          @@ -145,6 +153,11 @@ final class EmulatorCore {
+          @@ -145,6 +164,11 @@ final class EmulatorCore {
                    metadataFree = try symbol("touchhle_ios_game_metadata_free")
                    requestExit = try symbol("touchhle_ios_request_exit")
                    currentFPS = try symbol("touchhle_ios_current_fps")
@@ -456,7 +472,7 @@ jobs:
                var allowedOrientations: UIInterfaceOrientationMask = .portrait
                var onExit: (() -> Void)?
            
-          @@ -558,9 +607,27 @@ private final class GameControlsViewController: UIViewController {
+          @@ -558,9 +607,42 @@ private final class GameControlsViewController: UIViewController {
                    allowedOrientations
                }
            
@@ -481,11 +497,26 @@ jobs:
           +            frameView.isOpaque = true
           +            view.addSubview(frameView)
           +            touchhle_ios_set_native_frame_view(frameView)
+          +            let keyboardButton = UIButton(type: .system)
+          +            keyboardButton.setTitle("ABC", for: .normal)
+          +            keyboardButton.setTitleColor(.white, for: .normal)
+          +            keyboardButton.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+          +            keyboardButton.layer.cornerRadius = 8
+          +            keyboardButton.accessibilityLabel = "Show game keyboard"
+          +            keyboardButton.translatesAutoresizingMaskIntoConstraints = false
+          +            keyboardButton.addAction(UIAction { _ in touchhle_ios_request_keyboard() }, for: .touchUpInside)
+          +            view.addSubview(keyboardButton)
+          +            NSLayoutConstraint.activate([
+          +                keyboardButton.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 8),
+          +                keyboardButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+          +                keyboardButton.widthAnchor.constraint(equalToConstant: 46),
+          +                keyboardButton.heightAnchor.constraint(equalToConstant: 34)
+          +            ])
           +        }
                    view.addSubview(exitButton)
            
                    NSLayoutConstraint.activate([
-          @@ -638,10 +705,12 @@ final class TouchHLENativeHost: NSObject {
+          @@ -638,10 +720,12 @@ final class TouchHLENativeHost: NSObject {
                @MainActor
                static func prepareGameControls(
                    launchOrientation: Int,
@@ -498,7 +529,7 @@ jobs:
                        completion: completion
                    )
                }
-          @@ -670,6 +739,7 @@ final class TouchHLENativeHost: NSObject {
+          @@ -670,6 +754,7 @@ final class TouchHLENativeHost: NSObject {
                @MainActor
                private func presentGameControls(
                    launchOrientation: Int,
@@ -506,7 +537,7 @@ jobs:
                    completion: @escaping @MainActor () -> Void
                ) {
                    guard gameControlsWindow == nil,
-          @@ -681,10 +751,13 @@ final class TouchHLENativeHost: NSObject {
+          @@ -681,10 +766,13 @@ final class TouchHLENativeHost: NSObject {
            
                    let controlsWindow = GameControlsWindow(windowScene: windowScene)
                    controlsWindow.windowLevel = UIWindow.Level.normal + 3
@@ -522,7 +553,7 @@ jobs:
                    let launchOrientationMask: UIInterfaceOrientationMask
                    switch launchOrientation {
                    case 1:
-          @@ -701,7 +774,7 @@ final class TouchHLENativeHost: NSObject {
+          @@ -701,7 +789,7 @@ final class TouchHLENativeHost: NSObject {
            
                    controlsWindow.rootViewController = viewController
                    viewController.loadViewIfNeeded()
@@ -531,7 +562,7 @@ jobs:
                    controlsWindow.isHidden = false
                    gameControlsWindow = controlsWindow
            
-          @@ -776,6 +849,7 @@ final class TouchHLENativeHost: NSObject {
+          @@ -776,6 +864,7 @@ final class TouchHLENativeHost: NSObject {
            
                @MainActor
                private func dismissGameControls() {
@@ -543,7 +574,7 @@ jobs:
           index 9f37dbc4..4e90fc57 100644
           --- a/platform/ios/Sources/TouchHLEHost-Bridging-Header.h
           +++ b/platform/ios/Sources/TouchHLEHost-Bridging-Header.h
-          @@ -1,6 +1,18 @@
+          @@ -1,6 +1,19 @@
            #include <stdbool.h>
            #include <stdint.h>
            #include <stddef.h>
@@ -557,6 +588,7 @@ jobs:
           +);
           +TouchHLEIOSFrameSink _Nonnull touchhle_ios_native_frame_sink(void);
           +void touchhle_ios_set_native_frame_view(UIView * _Nullable view);
+          +void touchhle_ios_request_keyboard(void);
           +void touchhle_ios_forward_touch(int32_t phase, int64_t finger,
           +    float x, float y, float dx, float dy);
            
@@ -566,7 +598,7 @@ jobs:
           index 40ff8b51..d9d9f3a7 100644
           --- a/platform/ios/Sources/main.m
           +++ b/platform/ios/Sources/main.m
-          @@ -8,22 +8,119 @@
+          @@ -8,22 +8,208 @@
            #include <stdint.h>
            #include <stdio.h>
            #include <stdlib.h>
@@ -593,10 +625,100 @@ jobs:
           +// Clear the reference before tearing the window down.
           +static UIView *native_frame_view;
           +static unsigned long native_frame_count;
+          +static CGColorSpaceRef native_rgb_space;
+          +static void native_close_text_window(void);
           +
           +void touchhle_ios_set_native_frame_view(UIView *view) {
           +    native_frame_view = view;
+          +    if (!view) native_close_text_window();
           +    native_frame_count = 0;
+          +    if (native_rgb_space) {
+          +        CGColorSpaceRelease(native_rgb_space);
+          +        native_rgb_space = NULL;
+          +    }
+          +    if (view) {
+          +        native_rgb_space = CGColorSpaceCreateDeviceRGB();
+          +        view.layer.contentsGravity = kCAGravityResize;
+          +    }
+          +}
+          +
+          +// A manual fallback for games whose emulated UITextField requests focus
+          +// but whose SDL screen keyboard never appears. Keep the keyboard in a
+          +// visible, independent UIKit window and pass only the user's typed text.
+          +static UIWindow *native_text_window;
+          +
+          +static void native_close_text_window(void) {
+          +    if (!native_text_window) return;
+          +    native_text_window.hidden = YES;
+          +    native_text_window.rootViewController = nil;
+          +    native_text_window = nil;
+          +    if (native_frame_view.window && !native_frame_view.window.isHidden) {
+          +        [native_frame_view.window makeKeyWindow];
+          +    }
+          +}
+          +
+          +static void native_queue_text(NSString *string) {
+          +    const char *p = string.UTF8String;
+          +    if (!p) return;
+          +    SDL_Window *window = SDL_GetKeyboardFocus();
+          +    if (!window) window = SDL_GetMouseFocus();
+          +    const Uint32 windowID = window ? SDL_GetWindowID(window) : 0;
+          +    unsigned queued = 0;
+          +    while (*p) {
+          +        size_t n = strlen(p);
+          +        if (n >= SDL_TEXTINPUTEVENT_TEXT_SIZE) {
+          +            n = SDL_TEXTINPUTEVENT_TEXT_SIZE - 1;
+          +            // Do not split a UTF-8 codepoint between SDL text events.
+          +            while (n > 0 && (((unsigned char)p[n] & 0xC0) == 0x80)) --n;
+          +        }
+          +        if (!n) break;
+          +        SDL_Event event;
+          +        SDL_zero(event);
+          +        event.type = SDL_TEXTINPUT;
+          +        event.text.timestamp = SDL_GetTicks();
+          +        event.text.windowID = windowID;
+          +        memcpy(event.text.text, p, n);
+          +        if (SDL_PushEvent(&event) == 1) ++queued;
+          +        p += n;
+          +    }
+          +    // No password or nickname content is written to the log.
+          +    fprintf(stderr, "NATIVE-KEYBOARD text events queued=%u window=%u\n", queued, windowID);
+          +}
+          +
+          +void touchhle_ios_request_keyboard(void) {
+          +    UIWindow *gameWindow = native_frame_view.window;
+          +    if (!gameWindow || native_text_window) return;
+          +    if (@available(iOS 13.0, *)) {
+          +        UIWindowScene *scene = gameWindow.windowScene;
+          +        if (!scene) return;
+          +        native_text_window = [[UIWindow alloc] initWithWindowScene:scene];
+          +        native_text_window.windowLevel = UIWindowLevelAlert + 2;
+          +        native_text_window.backgroundColor = UIColor.clearColor;
+          +        native_text_window.opaque = NO;
+          +        UIViewController *controller = [[UIViewController alloc] init];
+          +        native_text_window.rootViewController = controller;
+          +        [native_text_window makeKeyAndVisible];
+          +        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Game text input"
+          +            message:@"Tap the game's text field before using this keyboard."
+          +            preferredStyle:UIAlertControllerStyleAlert];
+          +        [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+          +            field.autocorrectionType = UITextAutocorrectionTypeNo;
+          +            field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+          +        }];
+          +        [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel
+          +            handler:^(UIAlertAction *action) { native_close_text_window(); }]];
+          +        UITextField *inputField = alert.textFields.firstObject;
+          +        [alert addAction:[UIAlertAction actionWithTitle:@"Insert" style:UIAlertActionStyleDefault
+          +            handler:^(UIAlertAction *action) {
+          +                NSString *typed = inputField.text ?: @"";
+          +                native_close_text_window();
+          +                native_queue_text(typed);
+          +            }]];
+          +        [controller presentViewController:alert animated:NO completion:^{
+          +            [alert.textFields.firstObject becomeFirstResponder];
+          +        }];
+          +        fprintf(stderr, "NATIVE-KEYBOARD manual text prompt shown\n");
+          +    }
           +}
           +
           +static int32_t native_present_rgba(
@@ -623,7 +745,7 @@ jobs:
           +            memcpy(destination + row * stride, rgba + (height - 1 - row) * stride, stride);
           +        }
           +        CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
-          +        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+          +        CGColorSpaceRef space = native_rgb_space;
           +        CGImageRef image = NULL;
           +        if (provider && space) {
           +            // The final framebuffer is opaque. Ignore the unused alpha byte.
@@ -636,11 +758,11 @@ jobs:
           +            CGRect bounds = view.superview.bounds;
           +            [CATransaction begin];
           +            [CATransaction setDisableActions:YES];
-          +            view.frame = CGRectMake(bounds.origin.x + left * bounds.size.width,
+          +            CGRect target = CGRectMake(bounds.origin.x + left * bounds.size.width,
           +                bounds.origin.y + top * bounds.size.height,
           +                width_fraction * bounds.size.width,
           +                height_fraction * bounds.size.height);
-          +            view.layer.contentsGravity = kCAGravityResize;
+          +            if (!CGRectEqualToRect(view.frame, target)) view.frame = target;
           +            view.layer.contents = (__bridge id)image;
           +            [CATransaction commit];
           +            const unsigned long n = ++native_frame_count;
@@ -662,7 +784,6 @@ jobs:
           +        } else {
           +            fprintf(stderr, "NATIVE-UI could not create CGImage\n");
           +        }
-          +        if (space) CGColorSpaceRelease(space);
           +        if (provider) CGDataProviderRelease(provider);
           +        CFRelease(data);
           +        return result;
@@ -699,8 +820,13 @@ jobs:
           index 68444da3..ec6474b8 100644
           --- a/platform/ios/rust-entry/src/lib.rs
           +++ b/platform/ios/rust-entry/src/lib.rs
-          @@ -61,6 +61,11 @@ pub extern "C" fn touchhle_ios_current_fps() -> f32 {
-               touchHLE::host_fps()
+          @@ -61,6 +61,15 @@ pub extern "C" fn touchhle_ios_current_fps() -> f32 {
+          -    touchHLE::host_fps()
+          +    if touchHLE::host_frame_sink().is_some() {
+          +        touchHLE::native_host_fps()
+          +    } else {
+          +        touchHLE::host_fps()
+          +    }
            }
            
           +#[no_mangle]
@@ -711,7 +837,7 @@ jobs:
            #[no_mangle]
            pub extern "C" fn touchhle_ios_run() -> i32 {
                run_touchhle(vec![String::new()])
-          @@ -180,7 +185,13 @@ pub unsafe extern "C" fn touchhle_ios_run_game(
+          @@ -180,7 +189,13 @@ pub unsafe extern "C" fn touchhle_ios_run_game(
            
                let mut args = vec!["HyperHLE".to_owned(), path];
            
@@ -730,7 +856,7 @@ jobs:
           index 6fc98d67..e170ac01 100644
           --- a/src/frameworks/core_animation/composition.rs
           +++ b/src/frameworks/core_animation/composition.rs
-          @@ -42,6 +42,12 @@ pub(super) struct State {
+          @@ -42,6 +42,14 @@ pub(super) struct State {
                readback_drawable: Option<id>,
                last_readback_geometry: Option<(id, u32, u32, Matrix<4>)>,
                readback_geometry_reports: u8,
@@ -740,10 +866,12 @@ jobs:
           +    native_frame_next: Option<Instant>,
           +    #[cfg(target_os = "ios")]
           +    native_frame_count: u32,
+          +    #[cfg(target_os = "ios")]
+          +    native_fps_window: Option<(Instant, u32)>,
            }
            
            #[derive(PartialEq)]
-          @@ -326,6 +332,73 @@ unsafe fn dump_composite_diag(
+          @@ -326,6 +334,98 @@ unsafe fn dump_composite_diag(
                let _ = gles.GetError();
            }
            
@@ -760,10 +888,17 @@ jobs:
           +) {
           +    let Some(sink) = crate::host_frame_sink() else { return };
           +    let now = Instant::now();
-          +    if state.native_frame_next.is_some_and(|next| now < next) {
+          +    // The compositor already targets 60 Hz. Keep a second guard only for
+          +    // forced presents, with 1 ms tolerance for timer jitter. No catch-up burst.
+          +    let interval = Duration::from_nanos(1_000_000_000 / 60);
+          +    let tolerance = Duration::from_millis(1);
+          +    if state.native_frame_next.is_some_and(|next| now + tolerance < next) {
           +        return;
           +    }
-          +    state.native_frame_next = Some(now + Duration::from_millis(33));
+          +    state.native_frame_next = Some(match state.native_frame_next {
+          +        Some(next) if next + interval > now => next + interval,
+          +        _ => now + interval,
+          +    });
           +    let (x, y, width, height) = viewport;
           +    let (dw, dh) = drawable;
           +    if width == 0 || height == 0 || dw == 0 || dh == 0
@@ -806,6 +941,24 @@ jobs:
           +        x as f32 / dw as f32, (dh - y - height) as f32 / dh as f32,
           +        width as f32 / dw as f32, height as f32 / dh as f32,
           +    );
+          +    // Count only frames the host accepted, not guest present calls. This
+          +    // measures delivery to Core Animation, not the physical scan-out.
+          +    if result > 0 && result & 1 != 0 && result & 2 == 0 {
+          +        let delivered = Instant::now();
+          +        if let Some((start, count)) = state.native_fps_window.as_mut() {
+          +            *count = count.saturating_add(1);
+          +            let elapsed = delivered.duration_since(*start).as_secs_f32();
+          +            if elapsed >= 1.0 {
+          +                let fps = *count as f32 / elapsed;
+          +                crate::set_native_host_fps(fps);
+          +                log!("NATIVE-FPS delivered={fps:.1} size={width}x{height}");
+          +                *start = delivered;
+          +                *count = 0;
+          +            }
+          +        } else {
+          +            state.native_fps_window = Some((delivered, 0));
+          +        }
+          +    }
           +    if n <= 3 || n % 120 == 0 {
           +        let step = (bytes / 4 / 256).max(1);
           +        let nonblack = state.native_frame_pixels.chunks_exact(4).step_by(step)
@@ -817,7 +970,7 @@ jobs:
            // Core Animation presents at refresh boundaries and drops missed frames.
            // https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/CoreAnimation_guide/Introduction/Introduction.html
            const COMPOSITION_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
-          @@ -519,6 +592,8 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
+          @@ -519,6 +619,8 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
                    env.window().perf_context_token(),
                );
                let host_framebuffer = env.window().host_framebuffer();
@@ -826,7 +979,7 @@ jobs:
                if crate::env_flag_cached!("TOUCHHLE_TRACE_PRESENT") {
                    let viewport = present_frame_args.0;
                    let orientation = env.window().current_rotation();
-          @@ -971,6 +1046,14 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
+          @@ -971,6 +1073,14 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
                        present_frame_args.2,
                        present_frame_args.3,
                    );
@@ -845,7 +998,7 @@ jobs:
           index 11731ca3..6fd967d4 100644
           --- a/src/lib.rs
           +++ b/src/lib.rs
-          @@ -144,6 +144,25 @@ static HOST_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+          @@ -144,6 +144,44 @@ static HOST_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
            #[cfg(target_os = "ios")]
            static HOST_FPS_BITS: AtomicU32 = AtomicU32::new(0);
            
@@ -861,11 +1014,30 @@ jobs:
           +#[cfg(target_os = "ios")]
           +pub fn set_host_frame_sink(sink: Option<HostFrameSink>) {
           +    *HOST_FRAME_SINK.lock().unwrap() = sink;
+          +    *HOST_NATIVE_FPS.lock().unwrap() = None;
           +}
           +
           +#[cfg(target_os = "ios")]
           +pub fn host_frame_sink() -> Option<HostFrameSink> {
           +    *HOST_FRAME_SINK.lock().unwrap()
+          +}
+          +
+          +#[cfg(target_os = "ios")]
+          +static HOST_NATIVE_FPS: std::sync::Mutex<Option<(std::time::Instant, f32)>> =
+          +    std::sync::Mutex::new(None);
+          +
+          +#[cfg(target_os = "ios")]
+          +pub fn set_native_host_fps(fps: f32) {
+          +    *HOST_NATIVE_FPS.lock().unwrap() = Some((std::time::Instant::now(), fps));
+          +}
+          +
+          +#[cfg(target_os = "ios")]
+          +pub fn native_host_fps() -> f32 {
+          +    let guard = HOST_NATIVE_FPS.lock().unwrap();
+          +    match guard.as_ref() {
+          +        Some((updated, fps)) if updated.elapsed().as_secs_f32() < 2.0 => *fps,
+          +        _ => 0.0,
+          +    }
           +}
           +
            #[cfg(target_os = "ios")]
@@ -941,10 +1113,130 @@ jobs:
           tar xzf boost.tar.gz -C vendor
           mv vendor/boost_1_81_0 vendor/boost
 
+      - name: Route SDL2 dialogs and text input to the visible UIKit window
+        working-directory: emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - vendor/SDL <<'SDL_NATIVE_UI_PY'
+          """Patch the vendored SDL2 UIKit backend before build-sdl-shared.sh copies it.
+          Fail on an unfamiliar source layout rather than silently ship a no-op.
+          """
+          from pathlib import Path
+          import re
+          import sys
+
+          root = Path(sys.argv[1])
+          base = root / 'src/video/uikit'
+          helper = r'''
+          /* HyperHLE: the visible native presenter is a different UIWindow from SDL. */
+          static UIWindow *HyperHLE_NativeGameWindow(void)
+          {
+              if (@available(iOS 13.0, tvOS 13.0, *)) {
+                  for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+                      if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+                      if (scene.activationState != UISceneActivationStateForegroundActive &&
+                          scene.activationState != UISceneActivationStateForegroundInactive) continue;
+                      for (UIWindow *candidate in ((UIWindowScene *)scene).windows) {
+                          if ([candidate.accessibilityIdentifier isEqualToString:@"touchHLE.gameControls"] &&
+                              [candidate isOpaque] && ![candidate isHidden] && candidate.rootViewController) {
+                              return candidate;
+                          }
+                      }
+                  }
+              }
+              return nil;
+          }
+          '''
+
+          def exactly(text, pattern, replacement, desc):
+              out, count = re.subn(pattern, replacement, text, flags=re.MULTILINE)
+              if count != 1:
+                  raise SystemExit(f'{desc}: expected one anchor, found {count}')
+              return out
+
+          alert_path = base / 'SDL_uikitmessagebox.m'
+          s = alert_path.read_text()
+          s = exactly(s, r'^(static\s+BOOL\s+UIKit_ShowMessageBoxAlertController\s*\()',
+                      lambda m: '#include <stdio.h>\n' + helper + '\n' + m[0], 'alert helper')
+          # SDL2 already implements UIAlertController actions and waits for the selected
+          # button. Give it a dedicated normal UIWindow ABOVE our native game overlay.
+          # Retain the original path for SDL-only output and never fake a button press.
+          s = exactly(s, r'^(\s*)if\s*\(window\s*==\s*nil\s*\|\|\s*window\.rootViewController\s*==\s*nil\)\s*\{',
+                      lambda m: '\n    UIWindow *hyperhleNativeWindow = HyperHLE_NativeGameWindow();\n'
+                      '''    if (hyperhleNativeWindow) {
+                  if (@available(iOS 13.0, tvOS 13.0, *)) {
+                      alertwindow = [[UIWindow alloc] initWithWindowScene:hyperhleNativeWindow.windowScene];
+                      alertwindow.rootViewController = [[UIViewController alloc] init];
+                      alertwindow.windowLevel = UIWindowLevelAlert + 1;
+                      alertwindow.backgroundColor = [UIColor clearColor];
+                      alertwindow.opaque = NO;
+                      window = alertwindow;
+                      [alertwindow makeKeyAndVisible];
+                      fprintf(stderr, "NATIVE-ALERT presenting above native game window\\n");
+                  }
+              }\n''' + m[0], 'alert window selection')
+          s = exactly(s, r'(\[window\.rootViewController\s+presentViewController:alert\s+animated:)YES(\s+completion:nil\];)',
+                      lambda m: m[1] + '(hyperhleNativeWindow == nil)' + m[2], 'alert presentation')
+          # SDL's wait loop remains unchanged. Once the alert has closed, restore the
+          # game window's key status for touch/keyboard. Preserve SDL's return/button ID.
+          s = exactly(s, r'^(\s*)UIKit_ForceUpdateHomeIndicator\(\);',
+                      lambda m: '\n    if (hyperhleNativeWindow && ![hyperhleNativeWindow isHidden]) {\n'
+                      '        [hyperhleNativeWindow makeKeyWindow];\n'
+                      '        fprintf(stderr, "NATIVE-ALERT completed\\n");\n'
+                      '    }\n' + m[0], 'restore native game window')
+
+          keyboard_path = base / 'SDL_uikitviewcontroller.m'
+          k = keyboard_path.read_text()
+          k = exactly(k, r'^(@implementation\s+SDL_uikitviewcontroller\b)',
+                      lambda m: '#include <stdio.h>\n' + helper + '\n' + m[0], 'keyboard helper')
+          # SDL2 owns the hidden UITextField and its delegate. Reparent it into the
+          # actual visible window before asking UIKit to show the keyboard; do not
+          # replace its delegate or synthesize guest text. On hide restore its parent.
+          show_pattern = r'(?m)^([ \t]*)\[textField becomeFirstResponder\];[ \t]*$'
+          def show(m):
+              indent = m[1]
+              body = r'''UIWindow *hhKeyboardWindow = HyperHLE_NativeGameWindow();
+          if (hhKeyboardWindow) {
+              UIView *hhKeyboardParent = hhKeyboardWindow.rootViewController.view;
+              if (textField.superview != hhKeyboardParent) {
+                  [textField removeFromSuperview];
+                  [hhKeyboardParent addSubview:textField];
+              }
+              [hhKeyboardWindow makeKeyWindow];
+          }
+          BOOL hhKeyboardFocused = [textField becomeFirstResponder];
+          if (hhKeyboardWindow) {
+              fprintf(stderr, "NATIVE-KEYBOARD focus=%d key=%d\n", hhKeyboardFocused, hhKeyboardWindow.isKeyWindow);
+          }'''
+              # Scope the locals even when SDL's existing method contains multiple calls.
+              return indent + '{\n' + '\n'.join(indent+'    '+line for line in body.splitlines()) + '\n' + indent + '}'
+          k, show_count = re.subn(show_pattern, show, k)
+          if show_count < 1:
+              raise SystemExit('SDL2 keyboard: no standalone [textField becomeFirstResponder] anchor')
+          hide_pattern = r'(?m)^([ \t]*)\[textField resignFirstResponder\];[ \t]*$'
+          def hide(m):
+              i = m[1]
+              return m[0] + '\n' + i + '''if ([textField.window.accessibilityIdentifier isEqualToString:@"touchHLE.gameControls"]) {
+          ''' + i + '    [textField removeFromSuperview];\n' + i + '    [self.view addSubview:textField];\n' + i + '    fprintf(stderr, "NATIVE-KEYBOARD restored SDL text field\\n");\n' + i + '}'
+          k, hide_count = re.subn(hide_pattern, hide, k)
+          if hide_count < 1:
+              raise SystemExit('SDL2 keyboard: no standalone [textField resignFirstResponder] anchor')
+          # Write only after all anchors passed so failure is recoverable.
+          alert_path.write_text(s)
+          keyboard_path.write_text(k)
+          print(f'Patched native SDL2 dialogs and keyboard (show sites={show_count}, hide sites={hide_count})')
+          SDL_NATIVE_UI_PY
+
       - name: Build shared SDL2 for a physical iPhone
         working-directory: emulator
         shell: bash
-        run: sh platform/ios/scripts/build-sdl-shared.sh iphoneos
+        run: |
+          set -euo pipefail
+          sh platform/ios/scripts/build-sdl-shared.sh iphoneos
+          # Confirm that the actual source copied by the iOS build kept both changes.
+          grep -q 'NATIVE-ALERT presenting' build/sdl-ios-src/src/video/uikit/SDL_uikitmessagebox.m
+          grep -q 'NATIVE-KEYBOARD focus=' build/sdl-ios-src/src/video/uikit/SDL_uikitviewcontroller.m
 
       - name: Build patched HyperHLE for ARM64 iOS
         working-directory: emulator
@@ -975,6 +1267,14 @@ jobs:
       - name: Upload the unsigned IPA
         uses: actions/upload-artifact@v4
         with:
-          name: HyperHLE-iOS-Native-Output
+          name: HyperHLE-iOS-Native-UI-60FPS
           path: emulator/dist/HyperHLE-iOS-unsigned.ipa
           if-no-files-found: error
+
+      - name: Upload compilation diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: HyperHLE-iOS-Build-Log
+          path: emulator/build.log
+          if-no-files-found: ignore
